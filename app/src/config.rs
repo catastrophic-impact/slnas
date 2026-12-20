@@ -8,6 +8,44 @@ pub struct SyncDrive {
     pub uuid: String,
     pub label: Option<String>,
     pub marker: String,
+    /// Folder on the Mirror Drive that holds the copies (relative to the drive root).
+    #[serde(default = "default_mirror_path")]
+    pub path: String,
+}
+
+pub const DEFAULT_MIRROR_PATH: &str = "slnas-mirror";
+
+fn default_mirror_path() -> String {
+    DEFAULT_MIRROR_PATH.into()
+}
+
+fn yes() -> bool {
+    true
+}
+
+/// A folder name or relative path for the mirror folder: plain names only, no "..", no hidden names, no slashes at the ends.
+pub fn clean_mirror_path(input: &str) -> Result<String, String> {
+    let t = input.trim().trim_matches('/');
+    if t.is_empty() {
+        return Err("The folder name cannot be empty.".into());
+    }
+    let mut parts = vec![];
+    for c in Path::new(t).components() {
+        match c {
+            std::path::Component::Normal(n) => {
+                let n = n.to_string_lossy();
+                if n.starts_with('.') || n.contains('\\') || n.chars().any(|c| c.is_control()) {
+                    return Err("Folder names cannot start with a dot or contain special characters.".into());
+                }
+                if n.eq_ignore_ascii_case("lost+found") || n.eq_ignore_ascii_case("slnas-data") {
+                    return Err(format!("\"{n}\" cannot be used as the mirror folder."));
+                }
+                parts.push(n.into_owned());
+            }
+            _ => return Err("Use a simple folder name such as slnas-mirror or Backups/mirror (no \"..\" and no leading slash).".into()),
+        }
+    }
+    Ok(parts.join("/"))
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -20,6 +58,9 @@ pub struct Mirror {
     /// Path as the user chose it; display only, never used to find the folder.
     pub src_display: String,
     pub enabled: bool,
+    /// False until the first sync finished (or the user confirmed using an existing folder); then the first-sync preview no longer applies.
+    #[serde(default = "yes")]
+    pub first_done: bool,
 }
 
 /// What remote people may do with a shared folder. Only Storage is ever writable.
@@ -174,15 +215,15 @@ pub fn new_mirror(cfg: &Config, abs: &Path, drive: &crate::drives::Drive, rel: &
         }
     }
     let base = real.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "drive".into());
-    let base = sanitize(&base);
-    let mut dest = base.clone();
-    let mut n = 2;
-    while cfg.mirrors.iter().any(|m| m.dest_name.eq_ignore_ascii_case(&dest)) {
-        dest = format!("{base}-{n}");
-        n += 1;
+    let dest = sanitize(&base);
+    if let Some(other) = cfg.mirrors.iter().find(|m| m.dest_name.eq_ignore_ascii_case(&dest)) {
+        return Err(format!(
+            "A folder called \"{dest}\" is already being mirrored ({}). Two folders with the same name would share one place on the Mirror Drive. Rename this folder, then add it again.",
+            other.src_display
+        ));
     }
     let id = cfg.mirrors.iter().map(|m| m.id).max().unwrap_or(0) + 1;
-    Ok(Mirror { id, dest_name: dest, src_uuid: drive.uuid.clone(), src_rel: rel_s, src_display: real.display().to_string(), enabled: true })
+    Ok(Mirror { id, dest_name: dest, src_uuid: drive.uuid.clone(), src_rel: rel_s, src_display: real.display().to_string(), enabled: true, first_done: false })
 }
 
 /// Validate a folder chosen for sharing. Refuses anything that could expose SLNAS's own settings,
@@ -262,7 +303,7 @@ mod tests {
         let d = tmp("rt");
         let mut c = Config::default();
         c.paused = true;
-        c.sync_drive = Some(SyncDrive { uuid: "U".into(), label: None, marker: "m".into() });
+        c.sync_drive = Some(SyncDrive { uuid: "U".into(), label: None, marker: "m".into(), path: DEFAULT_MIRROR_PATH.into() });
         save(&d, &c).unwrap();
         let (c2, w) = load(&d);
         assert!(w.is_none() && c2.paused && c2.sync_drive == c.sync_drive);
@@ -273,6 +314,14 @@ mod tests {
         assert!(fs::read_dir(&d).unwrap().any(|e| e.unwrap().file_name().to_string_lossy().starts_with("config.json.bad-")));
         let (c4, _) = load(&tmp("empty"));
         assert_eq!(c4.interval_secs, 300);
+    }
+
+    #[test]
+    fn old_config_without_new_settings_still_loads() {
+        let old = r#"{"version":1,"sync_drive":{"uuid":"U","label":null,"marker":"m"},"mirrors":[{"id":1,"dest_name":"Photos","src_uuid":"S","src_rel":"Photos","src_display":"/x/Photos","enabled":true}],"shares":[],"interval_secs":300,"paused":false}"#;
+        let c: Config = serde_json::from_str(old).unwrap();
+        assert_eq!(c.sync_drive.unwrap().path, "slnas-mirror");
+        assert!(c.mirrors[0].first_done, "existing mirrors must not ask the first-sync question");
     }
 
     #[test]
@@ -288,11 +337,12 @@ mod tests {
         assert!(new_mirror(&cfg, &a, &drive("D1"), Path::new("x/Photos")).unwrap_err().contains("already"));
         assert!(new_mirror(&cfg, &b, &drive("D1"), Path::new("x/Photos/2020")).unwrap_err().contains("inside"));
         assert!(new_mirror(&cfg, &base, &drive("D1"), Path::new("x")).unwrap_err().contains("inside this one"));
-        // same folder name on another drive gets a distinct destination
-        let m2 = new_mirror(&cfg, &a, &drive("D2"), Path::new("y/Photos")).unwrap();
-        assert_eq!(m2.dest_name, "Photos-2");
-        assert_eq!(m2.id, 2);
-        cfg.sync_drive = Some(SyncDrive { uuid: "d1".into(), label: None, marker: "m".into() });
+        // same folder name on another drive is refused with a clear message
+        let e = new_mirror(&cfg, &a, &drive("D2"), Path::new("y/Photos")).unwrap_err();
+        assert!(e.contains("Rename this folder"), "{e}");
+        assert_eq!(clean_mirror_path(" /Backups/mirror/ ").unwrap(), "Backups/mirror");
+        assert!(clean_mirror_path("../x").is_err() && clean_mirror_path(".hid").is_err() && clean_mirror_path("").is_err());
+        cfg.sync_drive = Some(SyncDrive { uuid: "d1".into(), label: None, marker: "m".into(), path: DEFAULT_MIRROR_PATH.into() });
         assert!(new_mirror(&cfg, &base.join("Photos/2020"), &drive("D1"), Path::new("z")).unwrap_err().contains("Mirror Drive"));
         assert!(new_mirror(&cfg, Path::new("/etc"), &drive("D3"), Path::new("etc")).unwrap_err().contains("system"));
     }
@@ -321,7 +371,7 @@ mod tests {
         assert!(new_share(&cfg, &data, &base.join("app"), &drive("D1"), Path::new("x/app"), Kind::Data).unwrap_err().contains("settings"));
         // Mirror Drive and system folders
         assert!(new_share(&cfg, &data, Path::new("/etc"), &drive("D3"), Path::new("etc"), Kind::Data).unwrap_err().contains("system"));
-        cfg.sync_drive = Some(SyncDrive { uuid: "d9".into(), label: None, marker: "m".into() });
+        cfg.sync_drive = Some(SyncDrive { uuid: "d9".into(), label: None, marker: "m".into(), path: DEFAULT_MIRROR_PATH.into() });
         assert!(new_share(&cfg, &data, &c, &drive("D9"), Path::new("q"), Kind::Data).unwrap_err().contains("Mirror Drive"));
         // old config files without shares still load
         let (c0, _) = load(&tmp("noshares"));

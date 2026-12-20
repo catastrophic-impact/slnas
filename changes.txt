@@ -23,3 +23,11 @@
 - Videos with sound or picture formats browsers cannot play (for example E-AC3 audio, HEVC) are now converted on the server while streaming; every video has a "Play a converted version" link. ffmpeg (GPLv3 static build) is bundled; the AppImage is about 75 MB.
 - First public release: version 0.1.0.
 - AppImage file name now includes the version.
+- Status tab: live mirror progress with Stop after this file, portal activity, drive space bars and recent history.
+- Quit, stop and remove during a sync now ask first and finish the current file, never leaving a half-written file.
+- Choose the mirror folder on the Mirror Drive; the first sync into a folder that already has files shows what will be kept, replaced or deleted.
+- Drives that were used before are recognised by their marker (asks before reuse); clearer messages when a marker is missing.
+- Mount button for known unmounted drives and Safe unmount for any non-system drive, with plain reasons when it has to wait.
+- Warnings for FAT32 (4 GB limit) and drives that do not keep permissions; folders with the same name are refused with a hint to rename.
+- Whole-hour time shifts on FAT/NTFS drives no longer count as changes; Source/Mirror wording; autostart instructions in About.
+- Release 0.2.0.

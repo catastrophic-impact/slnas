@@ -4,7 +4,7 @@ A home NAS in one file, for people who just want to share folders from a Linux d
 
 SLNAS is a portable AppImage. Double-click it and a dark admin window opens on the computer that holds your files. From there you pick which folders to mirror to a backup-style drive and which folders to share with the other phones, tablets and computers on your home network. Those devices open a web page, sign in, and browse, download, stream music and video, upload files and even play retro games in the browser. When you close SLNAS, the web page goes away with it. There is no daemon, no installer and nothing in your home folder.
 
-> **Status:** early (version 0.0.1). It works on the developer's machines, but it has had little real-world testing. Read the [limits](#limits-and-things-to-know) before you rely on it, and keep real backups of anything important.
+> **Status:** early (version 0.2.0). It works on the developer's machines, but it has had little real-world testing. Read the [limits](#limits-and-things-to-know) before you rely on it, and keep real backups of anything important.
 
 ## Contents
 
@@ -25,7 +25,7 @@ SLNAS is a portable AppImage. Double-click it and a dark admin window opens on t
 
 ## What it does
 
-- **Mirrors folders to a Mirror Drive.** Choose a drive (ideally an external one you can unplug) and any number of folders. SLNAS copies new and changed files about every five minutes and removes from the mirror what you removed from the original. Many safeguards stop it from deleting anything when a drive is unplugged or a folder suddenly looks empty (see [Security model](#security-model)).
+- **Mirrors folders to a Mirror Drive.** Choose a drive (ideally an external one you can unplug) and any number of folders. SLNAS copies new and changed files about every five minutes and removes from the mirror what you removed from the source folder. Many safeguards stop it from deleting anything when a drive is unplugged or a folder suddenly looks empty (see [Security model](#security-model)).
 - **Shares folders on your network.** Each shared folder has a type that decides what people can do with it.
 - **Streams video and music** to a browser, with seeking, a playlist for the folder and "play next".
 - **Lets trusted people upload and manage files** in Storage folders, with a trash that only you can empty.
@@ -37,10 +37,10 @@ SLNAS is built for a trusted home network. It is not meant to be put on the inte
 
 ## Quick start
 
-1. Download `SLNAS-0.1.0-x86_64.AppImage`, make it executable and run it:
+1. Download `SLNAS-0.2.0-x86_64.AppImage`, make it executable and run it:
    ```sh
-   chmod +x SLNAS-0.1.0-x86_64.AppImage
-   ./SLNAS-0.1.0-x86_64.AppImage
+   chmod +x SLNAS-0.2.0-x86_64.AppImage
+   ./SLNAS-0.2.0-x86_64.AppImage
    ```
    Your desktop needs the usual GUI libraries (X11 or Wayland, GL, `libxkbcommon`) and `libfuse2` to run AppImages. On a system without FUSE, run it with `--appimage-extract-and-run`.
 2. **Drives tab:** pick a Mirror Drive if you want mirroring. The drive must be mounted (open it in your file manager once).
@@ -57,13 +57,14 @@ Everything is configured in the native window on the host computer. There is no 
 
 | Tab | What it is for |
 | --- | --- |
-| **Mirror** | Folders to mirror, sync status, "Sync all now", pause, interval, and approval of large deletions. |
+| **Mirror** | Folders to mirror, sync status, "Sync all now", pause, interval, and approval of large deletions. When a folder is first mirrored into a place that already has files, you see what would stay, be replaced and be deleted before anything happens. |
+| **Status** | Live progress of the running sync with a "Stop after this file" button, web portal activity (downloads, streaming, uploads, video conversions), drive space bars and recent history. |
 | **Sharing** | Choose shared folders and their type, change a type, stop sharing, empty the trash of Storage folders. |
-| **Drives** | Lists drives (marking the operating system drive and internal or external ones), picks the Mirror Drive. |
+| **Drives** | Lists drives (marking the operating system drive and internal or external ones), picks the Mirror Drive and the folder on it that holds the copies, mounts known drives that are plugged in but not mounted, and offers Safe unmount for any drive that is not part of the operating system. |
 | **Accounts** | Create accounts, show or change passwords, set the role, disable or delete accounts. |
 | **Network** | Certificate details and reset, firewall detection with copy-and-paste commands. |
 | **Logs** | Failed web logins since the app started. |
-| **About** | A short explanation of how mirroring works and where SLNAS keeps its data. |
+| **About** | A short explanation of how mirroring works, how to start SLNAS automatically, and where SLNAS keeps its data. |
 
 Quit SLNAS with the Quit button. A second copy started from the same folder refuses to run, so two copies can never sync at the same time.
 
@@ -169,7 +170,10 @@ SLNAS is meant for a home network and aims to be careful, not hardened.
 
 ## Limits and things to know
 
-- **A mirror is not a backup.** If a file is deleted or damaged on the original, the mirror copy follows within minutes. Keep a separate copy of anything important, for example on a drive that is usually unplugged. A Storage folder can also be mirrored, at your own risk.
+- **A mirror is not a backup by itself.** If a file is deleted or damaged in the source, the mirror copy follows within minutes. It becomes a backup when you stop it from following: use **Safe unmount** in the Drives tab, unplug the Mirror Drive and keep it somewhere safe. To keep several dated copies, stop mirroring, choose a new folder on the Mirror Drive in the Drives tab (for example `Backups/2026-12`) and mirror again; the old folder stays as it is. SLNAS never automates this. A Storage folder can also be mirrored, at your own risk.
+- **Starting SLNAS automatically.** SLNAS does not set this up (it never writes outside its own folder). Most desktop environments (KDE Plasma, GNOME, Xfce, Cinnamon, MATE and others) can start a program when you log in: open their settings (often called Autostart or Startup Applications) and add the SLNAS AppImage.
+- Two folders with the same name cannot both be mirrored (they would share one place on the Mirror Drive); rename one and add it again.
+- FAT32 drives cannot hold files over 4 GB. FAT32, exFAT and NTFS drives do not keep Linux permissions; SLNAS warns you when you choose such a drive.
 - Only **x86-64 Linux** AppImages are built.
 - Drives mounted as bind mounts or Btrfs subvolumes are listed as unsupported. Network drives and RAM disks are refused.
 - Mirroring to FAT, exFAT or NTFS skips file names those systems forbid, and reports them.

@@ -9,7 +9,10 @@ use std::{
     io::{self, Read, Write},
     os::unix::fs::{MetadataExt, PermissionsExt},
     path::{Component, Path, PathBuf},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        Mutex,
+    },
     time::SystemTime,
 };
 
@@ -45,11 +48,38 @@ pub struct Options {
     pub mtime_window_secs: f64,
     /// Absolute source paths never mirrored (e.g. the app's own data folder).
     pub exclude: Vec<PathBuf>,
+    /// Destination may store local time (FAT, exFAT, NTFS): times that differ by exactly 1 or 2 whole hours count as equal.
+    pub hour_shift: bool,
+}
+
+/// Live numbers about the copy that is running, read by the window. Reset at the start of every run.
+#[derive(Default)]
+pub struct Progress {
+    /// Asked to stop: the file being copied is finished, then the run ends. Never leaves a half-written file.
+    pub stop: AtomicBool,
+    pub files_total: AtomicUsize,
+    pub files_done: AtomicUsize,
+    pub bytes_total: AtomicU64,
+    pub bytes_done: AtomicU64,
+    pub cur_size: AtomicU64,
+    pub cur_done: AtomicU64,
+    pub cur_name: Mutex<String>,
+}
+
+impl Progress {
+    pub fn reset(&self) {
+        for a in [&self.bytes_total, &self.bytes_done, &self.cur_size, &self.cur_done] {
+            a.store(0, Ordering::Relaxed);
+        }
+        self.files_total.store(0, Ordering::Relaxed);
+        self.files_done.store(0, Ordering::Relaxed);
+        self.cur_name.lock().unwrap().clear();
+    }
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Options { case_insensitive: false, restricted_names: false, mtime_window_secs: 2.0, exclude: vec![] }
+        Options { case_insensitive: false, restricted_names: false, mtime_window_secs: 2.0, exclude: vec![], hour_shift: false }
     }
 }
 
@@ -73,6 +103,8 @@ pub struct Plan {
     /// A tree could not be fully read: nothing destructive is planned.
     pub incomplete: bool,
     pub bytes_to_copy: u64,
+    /// Files that exist on both sides but differ (they will be replaced).
+    pub replaced: usize,
     pub src_files: usize,
     pub dst_files: usize,
 }
@@ -195,12 +227,22 @@ fn key(rel: &Path, ci: bool) -> PathBuf {
     }
 }
 
-fn mtime_differs(a: SystemTime, b: SystemTime, window: f64) -> bool {
+fn mtime_differs(a: SystemTime, b: SystemTime, window: f64, hour_shift: bool) -> bool {
     let d = match a.duration_since(b) {
         Ok(d) => d,
         Err(e) => e.duration(),
-    };
-    d.as_secs_f64() > window
+    }
+    .as_secs_f64();
+    if d <= window {
+        return false;
+    }
+    if hour_shift {
+        let k = (d / 3600.0).round();
+        if (1.0..=2.0).contains(&k) && (d - k * 3600.0).abs() <= window {
+            return false;
+        }
+    }
+    true
 }
 
 pub fn build_plan(src_root: &Path, dst_root: &Path, opts: &Options) -> Plan {
@@ -268,7 +310,8 @@ pub fn build_plan(src_root: &Path, dst_root: &Path, opts: &Options) -> Plan {
             }
             (Kind::File { size, mtime }, Some(Kind::File { size: ds, mtime: dm })) => {
                 plan.src_files += 1;
-                if ds != size || mtime_differs(*mtime, *dm, opts.mtime_window_secs) {
+                if ds != size || mtime_differs(*mtime, *dm, opts.mtime_window_secs, opts.hour_shift) {
+                    plan.replaced += 1;
                     plan.bytes_to_copy += size;
                     plan.copies.push(CopyItem { rel: e.rel.clone(), size: *size, mtime: *mtime });
                 }
@@ -378,7 +421,9 @@ pub fn apply_conflicts(plan: &Plan, dst_root: &Path, rep: &mut Report) {
     }
 }
 
-pub fn apply_copies(plan: &Plan, src_root: &Path, dst_root: &Path, cancel: &AtomicBool, rep: &mut Report) {
+pub fn apply_copies(plan: &Plan, src_root: &Path, dst_root: &Path, cancel: &AtomicBool, prog: &Progress, rep: &mut Report) {
+    prog.files_total.store(plan.copies.len(), Ordering::Relaxed);
+    prog.bytes_total.store(plan.bytes_to_copy, Ordering::Relaxed);
     if let Err(e) = fs::create_dir_all(dst_root) {
         push_io_err(rep, "could not create", dst_root, &e);
         return;
@@ -393,10 +438,13 @@ pub fn apply_copies(plan: &Plan, src_root: &Path, dst_root: &Path, cancel: &Atom
         }
     }
     for item in &plan.copies {
-        if cancel.load(Ordering::Relaxed) {
+        if cancel.load(Ordering::Relaxed) || prog.stop.load(Ordering::Relaxed) {
             rep.cancelled = true;
             return;
         }
+        *prog.cur_name.lock().unwrap() = item.rel.display().to_string();
+        prog.cur_size.store(item.size, Ordering::Relaxed);
+        prog.cur_done.store(0, Ordering::Relaxed);
         if !safe_rel(&item.rel) {
             continue;
         }
@@ -408,10 +456,12 @@ pub fn apply_copies(plan: &Plan, src_root: &Path, dst_root: &Path, cancel: &Atom
                 continue;
             }
         }
-        match copy_one(&from, &to, item, cancel) {
+        match copy_one(&from, &to, item, cancel, prog) {
             Ok(()) => {
                 rep.copied += 1;
                 rep.bytes += item.size;
+                prog.files_done.fetch_add(1, Ordering::Relaxed);
+                prog.bytes_done.fetch_add(item.size, Ordering::Relaxed);
             }
             Err(e) if e.kind() == io::ErrorKind::Interrupted => {
                 rep.cancelled = true;
@@ -427,7 +477,7 @@ pub fn apply_copies(plan: &Plan, src_root: &Path, dst_root: &Path, cancel: &Atom
     }
 }
 
-pub fn copy_one(src: &Path, dst: &Path, item: &CopyItem, cancel: &AtomicBool) -> io::Result<()> {
+pub fn copy_one(src: &Path, dst: &Path, item: &CopyItem, cancel: &AtomicBool, prog: &Progress) -> io::Result<()> {
     let tmp = dst.with_file_name(format!("{TMP_PREFIX}{}", std::process::id()));
     let mut input = fs::File::open(src)?;
     let mut out = fs::OpenOptions::new().write(true).create(true).truncate(true).open(&tmp)?;
@@ -444,6 +494,7 @@ pub fn copy_one(src: &Path, dst: &Path, item: &CopyItem, cancel: &AtomicBool) ->
             }
             out.write_all(&buf[..n])?;
             total += n as u64;
+            prog.cur_done.store(total, Ordering::Relaxed);
         }
         let m = fs::metadata(src)?;
         if total != item.size || m.len() != item.size || m.modified()? != item.mtime {
@@ -509,7 +560,7 @@ mod tests {
         if allow_del {
             apply_conflicts(&plan, dst, &mut rep);
         }
-        apply_copies(&plan, src, dst, &cancel, &mut rep);
+        apply_copies(&plan, src, dst, &cancel, &Progress::default(), &mut rep);
         if allow_del {
             apply_deletes(&plan, dst, &cancel, &mut rep);
         }
@@ -687,7 +738,7 @@ mod tests {
         write(&s.join("f"), "12345", 100);
         write(&d.join("f"), "old", 50);
         let item = CopyItem { rel: "f".into(), size: 3, mtime: SystemTime::UNIX_EPOCH }; // stale plan
-        let r = copy_one(&s.join("f"), &d.join("f"), &item, &AtomicBool::new(false));
+        let r = copy_one(&s.join("f"), &d.join("f"), &item, &AtomicBool::new(false), &Progress::default());
         assert!(r.is_err());
         assert_eq!(read(&d.join("f")), "old", "destination must be untouched");
         assert!(!fs::read_dir(&d).unwrap().any(|e| e.unwrap().file_name().to_string_lossy().starts_with(TMP_PREFIX)));
@@ -730,12 +781,24 @@ mod tests {
     }
 
     #[test]
+    fn whole_hour_differences_are_ignored_only_when_asked() {
+        let t = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000);
+        let plus = |s: u64| t + std::time::Duration::from_secs(s);
+        assert!(mtime_differs(t, plus(3600), 2.0, false));
+        assert!(!mtime_differs(t, plus(3600), 2.0, true));
+        assert!(!mtime_differs(plus(7201), t, 2.0, true));
+        assert!(mtime_differs(t, plus(1800), 2.0, true));
+        assert!(mtime_differs(t, plus(3 * 3600), 2.0, true));
+        assert!(mtime_differs(t, plus(3610), 2.0, true));
+    }
+
+    #[test]
     fn cancel_stops_before_next_file() {
         let (s, d) = (tmp("n-s"), tmp("n-d"));
         write(&s.join("a"), "x", 5);
         let plan = build_plan(&s, &d, &Options::default());
         let mut rep = Report::default();
-        apply_copies(&plan, &s, &d, &AtomicBool::new(true), &mut rep);
+        apply_copies(&plan, &s, &d, &AtomicBool::new(true), &Progress::default(), &mut rep);
         assert!(rep.cancelled && rep.copied == 0);
     }
 }

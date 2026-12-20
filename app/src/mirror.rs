@@ -16,7 +16,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-pub const MIRROR_DIR: &str = "slnas-mirror";
+pub use config::DEFAULT_MIRROR_PATH as MIRROR_DIR;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum State {
@@ -25,7 +25,26 @@ pub enum State {
     Ok,
     Warning,
     NeedsApproval,
+    /// First sync into a mirror folder that already has files: the user must see and confirm what will happen.
+    NeedsConfirm,
     Blocked,
+}
+
+/// What the first sync into an existing mirror folder would do (shown before anything is touched).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct FirstPreview {
+    pub existing: usize,
+    pub identical: usize,
+    pub replace: usize,
+    pub delete: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum FirstChoice {
+    /// Replace differing files and delete files that are not in the source.
+    Continue,
+    /// Replace differing files, add new ones, delete nothing.
+    KeepExtras,
 }
 
 #[derive(Clone, Debug)]
@@ -40,17 +59,62 @@ pub struct MirrorStatus {
     pub errors: Vec<String>,
     /// Number of deletions waiting for approval (only meaningful in NeedsApproval).
     pub pending_deletes: usize,
+    pub preview: Option<FirstPreview>,
+}
+
+/// One line of the Status tab's recent history.
+#[derive(Clone, Debug)]
+pub struct HistoryEntry {
+    pub when: u64,
+    pub name: String,
+    pub state: State,
+    pub message: String,
+    pub copied: usize,
+    pub deleted: usize,
+    pub problems: usize,
 }
 
 impl Default for MirrorStatus {
     fn default() -> Self {
-        MirrorStatus { state: State::Never, message: "Not synced yet".into(), last_ok: None, last_attempt: None, copied: 0, deleted: 0, skipped: vec![], errors: vec![], pending_deletes: 0 }
+        MirrorStatus { state: State::Never, message: "Not synced yet".into(), last_ok: None, last_attempt: None, copied: 0, deleted: 0, skipped: vec![], errors: vec![], pending_deletes: 0, preview: None }
+    }
+}
+
+/// One transfer or conversion happening in the web portal right now (shown in the Status tab).
+#[derive(Clone, Debug)]
+pub struct Activity {
+    pub id: u64,
+    pub kind: &'static str,
+    pub who: String,
+    pub share: u32,
+    pub what: String,
+    pub total: u64,
+    pub done: Arc<std::sync::atomic::AtomicU64>,
+    pub started: u64,
+}
+
+/// Registers an activity while alive; the entry disappears when this is dropped (finished, failed or the browser went away).
+pub struct ActivityGuard {
+    sh: Arc<Shared>,
+    id: u64,
+    done: Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl ActivityGuard {
+    pub fn add(&self, n: u64) {
+        self.done.fetch_add(n, Ordering::Relaxed);
+    }
+}
+
+impl Drop for ActivityGuard {
+    fn drop(&mut self) {
+        self.sh.activity.lock().unwrap().retain(|a| a.id != self.id);
     }
 }
 
 pub enum Cmd {
     SyncAll,
-    SyncOne { id: u32, approve: Option<usize> },
+    SyncOne { id: u32, approve: Option<usize>, first: Option<FirstChoice> },
 }
 
 pub struct Shared {
@@ -61,6 +125,13 @@ pub struct Shared {
     pub status: Mutex<HashMap<u32, MirrorStatus>>,
     pub notice: Mutex<Vec<String>>,
     pub cancel: AtomicBool,
+    /// Live numbers for the copy in progress, and which folder it belongs to.
+    pub progress: sync::Progress,
+    pub running: Mutex<Option<u32>>,
+    pub history: Mutex<VecDeque<HistoryEntry>>,
+    pub activity: Mutex<Vec<Activity>>,
+    /// Drives (by UUID) that are being unmounted: nothing new is started on them.
+    pub holds: Mutex<Vec<String>>,
     cmds: Mutex<VecDeque<Cmd>>,
     cv: Condvar,
 }
@@ -81,9 +152,21 @@ impl Shared {
             status: Mutex::new(HashMap::new()),
             notice: Mutex::new(warn.into_iter().collect()),
             cancel: AtomicBool::new(false),
+            progress: sync::Progress::default(),
+            running: Mutex::new(None),
+            history: Mutex::new(VecDeque::new()),
+            activity: Mutex::new(Vec::new()),
+            holds: Mutex::new(Vec::new()),
             cmds: Mutex::new(VecDeque::new()),
             cv: Condvar::new(),
         })
+    }
+    pub fn begin(self: &Arc<Self>, kind: &'static str, who: &str, share: u32, what: &str, total: u64) -> ActivityGuard {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let done = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        self.activity.lock().unwrap().push(Activity { id, kind, who: who.to_string(), share, what: what.to_string(), total, done: done.clone(), started: now_secs() });
+        ActivityGuard { sh: self.clone(), id, done }
     }
     pub fn send(&self, c: Cmd) {
         self.cmds.lock().unwrap().push_back(c);
@@ -104,8 +187,8 @@ impl Shared {
 fn drive_msg(e: &DriveError, what: &str) -> String {
     match e {
         DriveError::NotMounted(_) => format!("{what} is not connected or not mounted. Mount the drive or update the path; syncing is paused until then."),
-        DriveError::MarkerMissing => format!("{what} is mounted but its SLNAS marker file is missing. If it is the right drive, re-mark it in the Drives tab; otherwise it may be an empty or replaced drive."),
-        DriveError::MarkerMismatch => format!("{what} has a different SLNAS marker than expected. This looks like a different drive; nothing was changed."),
+        DriveError::MarkerMissing => format!("{what} is connected, but SLNAS did not find its marker file on it (a small hidden file that tells SLNAS this is the right drive). Nothing was synced and nothing was changed. If this is the right drive, add it again as the Mirror Drive in the Drives tab. If you do not recognise this drive, it may have been reformatted or replaced."),
+        DriveError::MarkerMismatch => format!("{what} is connected, but its SLNAS marker file is different from the one SLNAS remembers, so it looks like a different drive. Nothing was synced and nothing was changed. If you meant to use this drive, add it again as the Mirror Drive in the Drives tab."),
         other => format!("{what}: {other}"),
     }
 }
@@ -149,10 +232,14 @@ fn gate(cfg: &Config, m: &Mirror, drives: &[Drive]) -> Result<Gate, String> {
     }
     let dest_root = drives::ensure_ready(drives, &sd.uuid, "", &sd.marker).map_err(|e| drive_msg(&e, "The Mirror Drive"))?;
     let src_root = drives::resolve(drives, &m.src_uuid, &m.src_rel).map_err(|e| drive_msg(&e, "The source folder"))?;
-    let mirror_dir = dest_root.join(MIRROR_DIR).join(&m.dest_name);
-    for p in [dest_root.join(MIRROR_DIR), mirror_dir.clone()] {
-        if std::fs::symlink_metadata(&p).map(|md| md.file_type().is_symlink()).unwrap_or(false) {
-            return Err(format!("{} is a symbolic link; refusing to write through it.", p.display()));
+    let rel_base = config::clean_mirror_path(&sd.path).map_err(|e| format!("The mirror folder setting is not valid: {e}"))?;
+    let mirror_base = dest_root.join(&rel_base);
+    let mirror_dir = mirror_base.join(&m.dest_name);
+    let mut walk_p = dest_root.clone();
+    for part in rel_base.split('/').chain(std::iter::once(m.dest_name.as_str())) {
+        walk_p.push(part);
+        if std::fs::symlink_metadata(&walk_p).map(|md| md.file_type().is_symlink()).unwrap_or(false) {
+            return Err(format!("{} is a symbolic link; refusing to write through it.", walk_p.display()));
         }
     }
     if mirror_dir.starts_with(&src_root) || src_root.starts_with(&mirror_dir) {
@@ -166,9 +253,11 @@ pub fn run_mirror(
     cfg: &Config,
     m: &Mirror,
     approve: Option<usize>,
+    first: Option<FirstChoice>,
     get_drives: &dyn Fn() -> Vec<Drive>,
     data_dir: &Path,
     cancel: &AtomicBool,
+    prog: &sync::Progress,
 ) -> MirrorStatus {
     let mut st = MirrorStatus { last_attempt: Some(now_secs()), ..Default::default() };
     let blocked = |mut st: MirrorStatus, msg: String| {
@@ -181,7 +270,7 @@ pub fn run_mirror(
         Err(e) => return blocked(st, e),
     };
     let data_abs = std::fs::canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_path_buf());
-    let opts = sync::Options { case_insensitive: g.ci, restricted_names: g.ci, mtime_window_secs: 2.0, exclude: vec![data_abs] };
+    let opts = sync::Options { case_insensitive: g.ci, restricted_names: g.ci, mtime_window_secs: 2.0, exclude: vec![data_abs], hour_shift: g.ci };
     let plan = sync::build_plan(&g.src_root, &g.mirror_dir, &opts);
     st.skipped = plan.skipped.iter().take(50).cloned().collect();
     if plan.incomplete {
@@ -201,7 +290,20 @@ pub fn run_mirror(
 
     // An approval covers only the number of deletions the user was shown, not whatever is planned later.
     let planned_deletes = plan.deletes.len() + plan.conflicts.len();
-    if let Some(why) = sync::needs_approval(&plan) {
+    // First sync into a mirror folder that already holds files: show exactly what would happen and wait for a choice.
+    if !m.first_done && first.is_none() && plan.dst_files > 0 {
+        st.state = State::NeedsConfirm;
+        st.message = format!("This place on the Mirror Drive already has {} files.", plan.dst_files);
+        st.preview = Some(FirstPreview {
+            existing: plan.dst_files,
+            identical: plan.src_files.saturating_sub(plan.copies.len()),
+            replace: plan.replaced,
+            delete: planned_deletes,
+        });
+        return st;
+    }
+    let keep_extras = first == Some(FirstChoice::KeepExtras);
+    if let Some(why) = sync::needs_approval(&plan).filter(|_| !keep_extras) {
         if approve.map_or(true, |n| planned_deletes > n) {
             st.state = State::NeedsApproval;
             st.message = why;
@@ -211,14 +313,14 @@ pub fn run_mirror(
     }
 
     let mut rep = sync::Report::default();
-    let destructive = !plan.deletes.is_empty() || !plan.conflicts.is_empty();
+    let destructive = !keep_extras && (!plan.deletes.is_empty() || !plan.conflicts.is_empty());
     if destructive {
         sync::apply_conflicts(&plan, &g.mirror_dir, &mut rep);
     }
-    sync::apply_copies(&plan, &g.src_root, &g.mirror_dir, cancel, &mut rep);
+    sync::apply_copies(&plan, &g.src_root, &g.mirror_dir, cancel, prog, &mut rep);
 
     let mut deletes_skipped = None;
-    if !plan.deletes.is_empty() {
+    if !plan.deletes.is_empty() && !keep_extras {
         if rep.cancelled {
             deletes_skipped = Some("stopped early");
         } else if !rep.errors.is_empty() {
@@ -241,7 +343,7 @@ pub fn run_mirror(
     }
     if rep.cancelled {
         st.state = State::Never;
-        st.message = "Stopped before finishing".into();
+        st.message = "Stopped before finishing. Nothing was left half-copied; the rest will be copied next time.".into();
     } else if rep.disk_full {
         st.state = State::Blocked;
         st.message = "The Mirror Drive ran out of space.".into();
@@ -282,29 +384,42 @@ pub fn worker(sh: Arc<Shared>) {
         }
         let timer = Instant::now() >= next;
         let cfg = sh.cfg.lock().unwrap().clone();
-        let mut jobs: Vec<(Mirror, Option<usize>)> = Vec::new();
+        let mut jobs: Vec<(Mirror, Option<usize>, Option<FirstChoice>)> = Vec::new();
         let mut all = timer && !cfg.paused;
         for c in &cmds {
             match c {
                 Cmd::SyncAll => all = true,
-                Cmd::SyncOne { id, approve } => {
+                Cmd::SyncOne { id, approve, first } => {
                     if let Some(m) = cfg.mirrors.iter().find(|m| m.id == *id) {
-                        jobs.push((m.clone(), *approve));
+                        jobs.push((m.clone(), *approve, *first));
                     }
                 }
             }
         }
         if all {
             for m in cfg.mirrors.iter().filter(|m| m.enabled) {
-                if !jobs.iter().any(|(j, _)| j.id == m.id) {
-                    jobs.push((m.clone(), None));
+                if !jobs.iter().any(|(j, _, _)| j.id == m.id) {
+                    jobs.push((m.clone(), None, None));
                 }
             }
         }
-        for (m, approve) in jobs {
+        sh.progress.stop.store(false, Ordering::Relaxed);
+        for (m, approve, first) in jobs {
             if sh.cancel.load(Ordering::Relaxed) {
                 return;
             }
+            if sh.progress.stop.load(Ordering::Relaxed) {
+                break;
+            }
+            {
+                let holds = sh.holds.lock().unwrap();
+                let mirror_uuid = cfg.sync_drive.as_ref().map(|d| d.uuid.clone()).unwrap_or_default();
+                if holds.iter().any(|u| u.eq_ignore_ascii_case(&m.src_uuid) || u.eq_ignore_ascii_case(&mirror_uuid)) {
+                    continue;
+                }
+            }
+            sh.progress.reset();
+            *sh.running.lock().unwrap() = Some(m.id);
             let prev = sh.status.lock().unwrap().get(&m.id).cloned().unwrap_or_default();
             sh.status.lock().unwrap().insert(m.id, MirrorStatus { state: State::Running, message: "Syncing...".into(), ..prev.clone() });
             let data_dir = sh.data_dir.clone();
@@ -312,8 +427,9 @@ pub fn worker(sh: Arc<Shared>) {
             let m2 = m.clone();
             let sh2 = sh.clone();
             let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-                run_mirror(&cfg2, &m2, approve, &drives::list_drives, &data_dir, &sh2.cancel)
+                run_mirror(&cfg2, &m2, approve, first, &drives::list_drives, &data_dir, &sh2.cancel, &sh2.progress)
             }));
+            *sh.running.lock().unwrap() = None;
             let mut st = match res {
                 Ok(s) => s,
                 Err(_) => MirrorStatus { state: State::Warning, message: "Internal error while syncing; please report this.".into(), ..Default::default() },
@@ -321,7 +437,25 @@ pub fn worker(sh: Arc<Shared>) {
             if st.last_ok.is_none() {
                 st.last_ok = prev.last_ok;
             }
-            sh.status.lock().unwrap().insert(m.id, st);
+            // First sync finished (or the user chose how to treat what was already there): the preview no longer applies.
+            if !m.first_done && matches!(st.state, State::Ok | State::Warning) {
+                let mut c = sh.cfg.lock().unwrap();
+                if let Some(x) = c.mirrors.iter_mut().find(|x| x.id == m.id) {
+                    x.first_done = true;
+                }
+                sh.save_cfg(&c);
+            }
+            let still_listed = sh.cfg.lock().unwrap().mirrors.iter().any(|x| x.id == m.id);
+            if st.copied + st.deleted > 0 || st.state != prev.state {
+                if !matches!(st.state, State::NeedsConfirm) || prev.state != State::NeedsConfirm {
+                    let mut h = sh.history.lock().unwrap();
+                    h.push_front(HistoryEntry { when: now_secs(), name: m.src_display.clone(), state: st.state.clone(), message: st.message.clone(), copied: st.copied, deleted: st.deleted, problems: st.errors.len() });
+                    h.truncate(50);
+                }
+            }
+            if still_listed {
+                sh.status.lock().unwrap().insert(m.id, st);
+            }
         }
         if timer {
             next = Instant::now() + Duration::from_secs(cfg.interval_secs.max(config::MIN_INTERVAL));
@@ -357,15 +491,108 @@ mod tests {
         fs::create_dir_all(src_drive.join("Videos")).unwrap();
         let marker = drives::write_marker(&dst_drive).unwrap();
         let cfg = Config {
-            sync_drive: Some(SyncDrive { uuid: "DST".into(), label: None, marker }),
-            mirrors: vec![Mirror { id: 1, dest_name: "Videos".into(), src_uuid: "SRC".into(), src_rel: "Videos".into(), src_display: "x".into(), enabled: true }],
+            sync_drive: Some(SyncDrive { uuid: "DST".into(), label: None, marker, path: MIRROR_DIR.into() }),
+            mirrors: vec![Mirror { id: 1, dest_name: "Videos".into(), src_uuid: "SRC".into(), src_rel: "Videos".into(), src_display: "x".into(), enabled: true, first_done: true }],
             ..Config::default()
         };
         Env { src_drive, dst_drive, cfg, data }
     }
     fn go(e: &Env, mounted: &[(&str, &Path)], approve: Option<usize>) -> MirrorStatus {
         let list: Vec<Drive> = mounted.iter().enumerate().map(|(i, (u, p))| drive(u, &format!("/dev/t{i}"), p)).collect();
-        run_mirror(&e.cfg, &e.cfg.mirrors[0], approve, &move || list.clone(), &e.data, &AtomicBool::new(false))
+        run_mirror(&e.cfg, &e.cfg.mirrors[0], approve, None, &move || list.clone(), &e.data, &AtomicBool::new(false), &sync::Progress::default())
+    }
+
+    fn stamp(p: &Path, secs: u64) {
+        fs::File::options().write(true).open(p).unwrap().set_modified(UNIX_EPOCH + Duration::from_secs(secs)).unwrap();
+    }
+    fn go_first(e: &Env, approve: Option<usize>, first: Option<FirstChoice>) -> MirrorStatus {
+        let list = vec![drive("SRC", "/dev/t0", &e.src_drive), drive("DST", "/dev/t1", &e.dst_drive)];
+        run_mirror(&e.cfg, &e.cfg.mirrors[0], approve, first, &move || list.clone(), &e.data, &AtomicBool::new(false), &sync::Progress::default())
+    }
+    /// Source: new.mkv, same.mkv, diff.mkv. Mirror folder already holds same.mkv (identical), diff.mkv (older version), extra.txt.
+    fn existing_mirror(n: &str) -> Env {
+        let mut e = env(n);
+        e.cfg.mirrors[0].first_done = false;
+        let (s, d) = (e.src_drive.join("Videos"), e.dst_drive.join("slnas-mirror/Videos"));
+        fs::create_dir_all(&d).unwrap();
+        fs::write(s.join("new.mkv"), "n").unwrap();
+        fs::write(s.join("same.mkv"), "s").unwrap();
+        fs::write(d.join("same.mkv"), "s").unwrap();
+        fs::write(s.join("diff.mkv"), "new version").unwrap();
+        fs::write(d.join("diff.mkv"), "old").unwrap();
+        fs::write(d.join("extra.txt"), "keep me?").unwrap();
+        stamp(&s.join("same.mkv"), 1_000_000);
+        stamp(&d.join("same.mkv"), 1_000_000);
+        e
+    }
+
+    #[test]
+    fn first_sync_into_existing_folder_shows_a_preview_and_changes_nothing() {
+        let e = existing_mirror("prev");
+        let s = go_first(&e, None, None);
+        assert_eq!(s.state, State::NeedsConfirm, "{}", s.message);
+        assert_eq!(s.preview, Some(FirstPreview { existing: 3, identical: 1, replace: 1, delete: 1 }));
+        let d = e.dst_drive.join("slnas-mirror/Videos");
+        assert_eq!(fs::read_to_string(d.join("diff.mkv")).unwrap(), "old");
+        assert!(d.join("extra.txt").exists() && !d.join("new.mkv").exists());
+    }
+
+    #[test]
+    fn first_sync_keep_extras_deletes_nothing() {
+        let e = existing_mirror("keep");
+        let s = go_first(&e, None, Some(FirstChoice::KeepExtras));
+        assert_eq!(s.state, State::Ok, "{}", s.message);
+        let d = e.dst_drive.join("slnas-mirror/Videos");
+        assert!(d.join("extra.txt").exists());
+        assert_eq!(fs::read_to_string(d.join("diff.mkv")).unwrap(), "new version");
+        assert!(d.join("new.mkv").exists());
+    }
+
+    #[test]
+    fn first_sync_continue_replaces_and_deletes_as_shown() {
+        let e = existing_mirror("cont");
+        let s = go_first(&e, Some(1), Some(FirstChoice::Continue));
+        assert_eq!(s.state, State::Ok, "{}", s.message);
+        let d = e.dst_drive.join("slnas-mirror/Videos");
+        assert!(!d.join("extra.txt").exists());
+        assert_eq!(fs::read_to_string(d.join("diff.mkv")).unwrap(), "new version");
+    }
+
+    #[test]
+    fn mirror_folder_can_be_chosen_per_drive() {
+        let mut e = env("path");
+        e.cfg.sync_drive.as_mut().unwrap().path = "Backups/mirror".into();
+        fs::write(e.src_drive.join("Videos/a.mkv"), "aaa").unwrap();
+        let both = [("SRC", e.src_drive.as_path()), ("DST", e.dst_drive.as_path())];
+        let s = go(&e, &both, None);
+        assert_eq!(s.state, State::Ok, "{}", s.message);
+        assert!(e.dst_drive.join("Backups/mirror/Videos/a.mkv").exists());
+        assert!(!e.dst_drive.join("slnas-mirror").exists());
+    }
+
+    #[test]
+    fn stop_request_ends_the_run_cleanly() {
+        let e = env("stop");
+        for i in 0..3 {
+            fs::write(e.src_drive.join(format!("Videos/{i}.mkv")), "x").unwrap();
+        }
+        let prog = sync::Progress::default();
+        prog.stop.store(true, Ordering::Relaxed);
+        let list = vec![drive("SRC", "/dev/t0", &e.src_drive), drive("DST", "/dev/t1", &e.dst_drive)];
+        let s = run_mirror(&e.cfg, &e.cfg.mirrors[0], None, None, &move || list.clone(), &e.data, &AtomicBool::new(false), &prog);
+        assert!(s.message.contains("Stopped"), "{}", s.message);
+        let left: Vec<_> = fs::read_dir(e.dst_drive.join("slnas-mirror/Videos")).map(|r| r.flatten().collect()).unwrap_or_default();
+        assert!(left.is_empty(), "no files, no temp files: {left:?}");
+    }
+
+    #[test]
+    fn missing_marker_message_says_what_to_do() {
+        let e = env("mk");
+        fs::remove_file(e.dst_drive.join(".slnas-drive")).unwrap();
+        let both = [("SRC", e.src_drive.as_path()), ("DST", e.dst_drive.as_path())];
+        let s = go(&e, &both, None);
+        assert_eq!(s.state, State::Blocked);
+        assert!(s.message.contains("marker file") && s.message.contains("add it again as the Mirror Drive"), "{}", s.message);
     }
 
     #[test]
@@ -456,7 +683,7 @@ mod tests {
             }
             v
         };
-        let s = run_mirror(&e.cfg, &e.cfg.mirrors[0], None, &list, &e.data, &AtomicBool::new(false));
+        let s = run_mirror(&e.cfg, &e.cfg.mirrors[0], None, None, &list, &e.data, &AtomicBool::new(false), &sync::Progress::default());
         assert_eq!(s.state, State::Warning, "{}", s.message);
         assert!(e.dst_drive.join("slnas-mirror/Videos/new").exists(), "copies still happen");
         assert!(e.dst_drive.join("slnas-mirror/Videos/0").exists(), "deletion must be skipped");

@@ -5,12 +5,12 @@ use crate::{
     config::{self, Config, Kind, Mirror, Share, SyncDrive},
     drives::{self, Drive},
     web,
-    mirror::{self, fmt_bytes, Cmd, MirrorStatus, Shared, State},
+    mirror::{self, fmt_bytes, Cmd, FirstChoice, MirrorStatus, Shared, State},
 };
 use eframe::egui::{self, Color32, RichText};
 use std::{
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{atomic::Ordering, Arc, Mutex},
     time::{Duration, Instant},
 };
 
@@ -27,6 +27,7 @@ const BAD: Color32 = Color32::from_rgb(235, 98, 98);
 #[derive(PartialEq, Clone, Copy)]
 enum Tab {
     Mirror,
+    Status,
     Sharing,
     Drives,
     Accounts,
@@ -37,7 +38,13 @@ enum Tab {
 
 enum Action {
     SyncAll,
-    SyncOne(u32, Option<usize>),
+    SyncOne(u32, Option<usize>, Option<FirstChoice>),
+    StopSync,
+    Mount(String),
+    Unmount(Drive),
+    SetMirrorPath(String),
+    ConfirmReuse(Drive),
+    QuitRequest,
     TogglePause,
     SetInterval(u64),
     ToggleEnabled(u32),
@@ -89,6 +96,22 @@ pub struct App {
     trash: std::collections::HashMap<u32, (Instant, usize, u64)>,
     trash_confirm: Option<u32>,
     cert_confirm: bool,
+    /// The chosen drive already has an SLNAS marker (used before): ask before reusing it.
+    confirm_reuse: Option<Drive>,
+    quit_dialog: bool,
+    /// Quit as soon as no sync is running.
+    quit_pending: bool,
+    unmount: Option<UnmountJob>,
+    /// Unsaved text of the mirror folder box in the Drives tab.
+    path_edit: Option<String>,
+}
+
+/// A safe-unmount in progress: first wait for whatever is using the drive, then unmount, then report.
+struct UnmountJob {
+    drive: Drive,
+    name: String,
+    started: bool,
+    result: Arc<Mutex<Option<Result<String, String>>>>,
 }
 
 pub fn run(sh: Arc<Shared>, web: Result<String, String>, fatal: Option<String>) -> eframe::Result {
@@ -124,6 +147,11 @@ pub fn run(sh: Arc<Shared>, web: Result<String, String>, fatal: Option<String>) 
                 trash: Default::default(),
                 trash_confirm: None,
                 cert_confirm: false,
+                confirm_reuse: None,
+                quit_dialog: false,
+                quit_pending: false,
+                unmount: None,
+                path_edit: None,
             }))
         }),
     )
@@ -194,7 +222,7 @@ fn state_color(s: &State) -> Color32 {
     match s {
         State::Ok => OK,
         State::Running => ACCENT,
-        State::Warning | State::NeedsApproval => WARN,
+        State::Warning | State::NeedsApproval | State::NeedsConfirm => WARN,
         State::Blocked => BAD,
         State::Never => MUTED,
     }
@@ -206,8 +234,18 @@ fn state_name(s: &State) -> &'static str {
         State::Running => "Syncing",
         State::Warning => "Problems",
         State::NeedsApproval => "Needs your approval",
+        State::NeedsConfirm => "Needs your choice",
         State::Blocked => "Not syncing",
         State::Never => "Waiting",
+    }
+}
+
+/// What a user should know before copying onto this kind of file system (empty when nothing special).
+fn fs_warning(fstype: &str) -> String {
+    match fstype {
+        "vfat" => "\n\nThis drive is FAT32. FAT32 cannot hold any single file bigger than 4 GB: such files will fail to copy and will be listed as problems. It also does not keep Linux file permissions or owners, so copies are plain copies. Formatting the drive as exFAT or ext4 avoids the size limit (formatting erases it).".to_string(),
+        "exfat" | "ntfs" | "ntfs3" | "fuseblk" => "\n\nThis drive does not keep Linux file permissions or owners, and some file names that Linux allows (for example with a colon or a trailing space) are not allowed on it. Such files are skipped and listed as problems; copies are otherwise plain copies.".to_string(),
+        _ => String::new(),
     }
 }
 
@@ -220,7 +258,23 @@ impl App {
         for a in actions {
             match a {
                 Action::SyncAll => self.sh.send(Cmd::SyncAll),
-                Action::SyncOne(id, ap) => self.sh.send(Cmd::SyncOne { id, approve: ap }),
+                Action::SyncOne(id, ap, first) => self.sh.send(Cmd::SyncOne { id, approve: ap, first }),
+                Action::StopSync => self.sh.progress.stop.store(true, Ordering::Relaxed),
+                Action::QuitRequest => {
+                    if self.sh.running.lock().unwrap().is_some() {
+                        self.quit_dialog = true;
+                    } else {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                }
+                Action::Mount(uuid) => self.start_mount(uuid),
+                Action::Unmount(d) => {
+                    let name = d.label.clone().unwrap_or_else(|| d.mount_point.display().to_string());
+                    self.sh.holds.lock().unwrap().push(d.uuid.clone());
+                    self.unmount = Some(UnmountJob { drive: d, name, started: false, result: Arc::new(Mutex::new(None)) });
+                }
+                Action::SetMirrorPath(raw) => self.set_mirror_path(&raw),
+                Action::ConfirmReuse(d) => self.set_sync_drive(d),
                 Action::TogglePause => {
                     let mut c = self.sh.cfg.lock().unwrap();
                     c.paused = !c.paused;
@@ -235,11 +289,17 @@ impl App {
                     let mut c = self.sh.cfg.lock().unwrap();
                     if let Some(m) = c.mirrors.iter_mut().find(|m| m.id == id) {
                         m.enabled = !m.enabled;
+                        if !m.enabled && *self.sh.running.lock().unwrap() == Some(id) {
+                            self.sh.progress.stop.store(true, Ordering::Relaxed);
+                        }
                     }
                     self.sh.save_cfg(&c);
                 }
                 Action::AskRemove(id) => self.confirm_remove = Some(id),
                 Action::Remove(id) => {
+                    if *self.sh.running.lock().unwrap() == Some(id) {
+                        self.sh.progress.stop.store(true, Ordering::Relaxed);
+                    }
                     let mut c = self.sh.cfg.lock().unwrap();
                     c.mirrors.retain(|m| m.id != id);
                     self.sh.save_cfg(&c);
@@ -250,10 +310,10 @@ impl App {
                     if has_other {
                         self.confirm_drive = Some(d);
                     } else {
-                        self.set_sync_drive(d);
+                        self.check_marker_then_set(d);
                     }
                 }
-                Action::ConfirmUseDrive(d) => self.set_sync_drive(d),
+                Action::ConfirmUseDrive(d) => self.check_marker_then_set(d),
                 Action::ReMark => {
                     let sd = self.sh.cfg.lock().unwrap().sync_drive.clone();
                     if let Some(sd) = sd {
@@ -277,6 +337,166 @@ impl App {
         }
     }
 
+    /// A drive that already carries an SLNAS marker was used before (maybe by an earlier install): ask first, never overwrite it.
+    fn check_marker_then_set(&mut self, d: Drive) {
+        let known = self.sh.cfg.lock().unwrap().sync_drive.as_ref().and_then(|s| if s.uuid.eq_ignore_ascii_case(&d.uuid) { Some(s.marker.clone()) } else { None });
+        let existing = std::fs::canonicalize(&d.mount_point).ok().and_then(|r| drives::read_marker(&r).ok().flatten());
+        match (existing, known) {
+            (Some(m), Some(k)) if m == k => self.set_sync_drive(d),
+            (Some(_), _) => self.confirm_reuse = Some(d),
+            (None, _) => self.set_sync_drive(d),
+        }
+    }
+
+    fn set_mirror_path(&mut self, raw: &str) {
+        if self.sh.running.lock().unwrap().is_some() {
+            self.msg = Some("A sync is running. Wait until it has finished (or stop it on the Status tab), then change the folder.".into());
+            return;
+        }
+        match config::clean_mirror_path(raw) {
+            Ok(path) => {
+                let mut c = self.sh.cfg.lock().unwrap();
+                let Some(sd) = c.sync_drive.as_mut() else { return };
+                if sd.path == path {
+                    self.path_edit = None;
+                    return;
+                }
+                sd.path = path.clone();
+                for m in c.mirrors.iter_mut() {
+                    m.first_done = false;
+                }
+                self.sh.save_cfg(&c);
+                drop(c);
+                self.path_edit = None;
+                self.msg = Some(format!("Copies will now go into \"{path}\" on the Mirror Drive. Copies already in the old folder are not touched or moved. If the new folder already has files, you will be shown what would change before anything is copied."));
+                self.sh.send(Cmd::SyncAll);
+            }
+            Err(e) => self.msg = Some(e),
+        }
+    }
+
+    fn start_mount(&mut self, uuid: String) {
+        let sh = self.sh.clone();
+        std::thread::spawn(move || {
+            let text = match drives::mount(&uuid) {
+                Err(e) => format!("Could not mount the drive: {e}"),
+                Ok(done) => {
+                    let sd = sh.cfg.lock().unwrap().sync_drive.clone().filter(|s| s.uuid.eq_ignore_ascii_case(&uuid));
+                    match sd {
+                        None => format!("Mounted. {done}"),
+                        Some(sd) => {
+                            let found = drives::list_drives().into_iter().find(|d| d.uuid.eq_ignore_ascii_case(&uuid));
+                            let marker = found.as_ref().and_then(|d| std::fs::canonicalize(&d.mount_point).ok()).and_then(|r| drives::read_marker(&r).ok().flatten());
+                            match marker {
+                                Some(m) if m == sd.marker => {
+                                    sh.send(Cmd::SyncAll);
+                                    format!("Mounted and checked: this is your Mirror Drive. {done}")
+                                }
+                                Some(_) => "The drive is mounted, but its SLNAS marker file is different from the one SLNAS remembers, so it looks like a different drive. Nothing will be synced to it. If you meant to use it, add it again as the Mirror Drive in the Drives tab.".to_string(),
+                                None => "The drive is mounted, but SLNAS did not find its marker file on it, so nothing will be synced to it. If this is the right drive, add it again as the Mirror Drive in the Drives tab.".to_string(),
+                            }
+                        }
+                    }
+                }
+            };
+            sh.notice.lock().unwrap().push(text);
+        });
+    }
+
+    /// Everything that currently stops a drive from being unmounted, in plain words. Empty means it is safe to start.
+    fn unmount_blockers(&self, d: &Drive) -> Vec<String> {
+        let cfg = self.sh.cfg.lock().unwrap().clone();
+        let mut out = vec![];
+        if let Some(id) = *self.sh.running.lock().unwrap() {
+            if let Some(m) = cfg.mirrors.iter().find(|m| m.id == id) {
+                let mirror_uuid = cfg.sync_drive.as_ref().map(|s| s.uuid.clone()).unwrap_or_default();
+                if m.src_uuid.eq_ignore_ascii_case(&d.uuid) || mirror_uuid.eq_ignore_ascii_case(&d.uuid) {
+                    let p = &self.sh.progress;
+                    let name = p.cur_name.lock().unwrap().clone();
+                    out.push(format!(
+                        "A sync of {} is finishing the file it is copying{} ({} of {}). It stops right after this file and leaves nothing half-copied.",
+                        m.src_display,
+                        if name.is_empty() { String::new() } else { format!(": {name}") },
+                        fmt_bytes(p.cur_done.load(Ordering::Relaxed)),
+                        fmt_bytes(p.cur_size.load(Ordering::Relaxed)),
+                    ));
+                }
+            }
+        }
+        for a in self.sh.activity.lock().unwrap().iter() {
+            if let Some(sh) = cfg.shares.iter().find(|s| s.id == a.share && s.uuid.eq_ignore_ascii_case(&d.uuid)) {
+                let done = a.done.load(Ordering::Relaxed);
+                let pct = if a.total > 0 { format!(" ({}%)", (done * 100 / a.total).min(100)) } else { String::new() };
+                out.push(format!("{} is using the shared folder \"{}\": {} {}{}. It has to finish or be closed in their browser first.", if a.who.is_empty() { "Someone" } else { &a.who }, sh.name, a.kind.to_lowercase(), a.what, pct));
+            }
+        }
+        out
+    }
+
+    fn unmount_dialog(&mut self, ctx: &egui::Context) {
+        let Some(job) = self.unmount.as_ref() else { return };
+        let uuid = job.drive.uuid.clone();
+        let name = job.name.clone();
+        let done = job.result.lock().unwrap().clone();
+        let mut close = false;
+        if done.is_none() && !job.started {
+            let blockers = self.unmount_blockers(&job.drive.clone());
+            if blockers.is_empty() {
+                let drive = job.drive.clone();
+                let res = job.result.clone();
+                if let Some(j) = self.unmount.as_mut() {
+                    j.started = true;
+                }
+                std::thread::spawn(move || {
+                    let r = drives::unmount(&drive);
+                    *res.lock().unwrap() = Some(r);
+                });
+            } else {
+                // make sure a running sync on this drive ends after its current file
+                self.sh.progress.stop.store(true, Ordering::Relaxed);
+            }
+        }
+        let started = self.unmount.as_ref().map_or(false, |j| j.started);
+        let blockers = if started || done.is_some() { vec![] } else { self.unmount_blockers(&self.unmount.as_ref().unwrap().drive.clone()) };
+        egui::Window::new(format!("Safe unmount: {name}")).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+            ui.set_max_width(460.0);
+            match &done {
+                Some(Ok(t)) => {
+                    ui.colored_label(OK, "It is now safe to unplug this drive.");
+                    ui.label(RichText::new(t).color(MUTED));
+                    ui.label(RichText::new("Syncing and sharing from it resume when you plug it in and mount it again.").color(MUTED));
+                }
+                Some(Err(e)) => {
+                    ui.colored_label(BAD, "The drive was NOT unmounted. Do not unplug it yet.");
+                    ui.label(e);
+                }
+                None if started => {
+                    ui.colored_label(WARN, "Finishing writes to the drive. Do not unplug it yet; this message changes when it is safe.");
+                    ui.add(egui::ProgressBar::new(0.0).animate(true));
+                }
+                None => {
+                    ui.colored_label(WARN, "Waiting before unmounting. Do not unplug the drive yet.");
+                    for b in &blockers {
+                        ui.label(format!("- {b}"));
+                    }
+                    ui.label(RichText::new("No new syncs start on this drive while you wait.").color(MUTED));
+                }
+            }
+            if done.is_some() {
+                if ui.button("OK").clicked() {
+                    close = true;
+                }
+            } else if !started && ui.button("Cancel").clicked() {
+                close = true;
+            }
+        });
+        if close {
+            self.sh.holds.lock().unwrap().retain(|u| !u.eq_ignore_ascii_case(&uuid));
+            self.unmount = None;
+            self.drives = drives::list_drives();
+        }
+    }
+
     fn set_sync_drive(&mut self, d: Drive) {
         let root = match std::fs::canonicalize(&d.mount_point) {
             Ok(r) => r,
@@ -288,10 +508,16 @@ impl App {
         match drives::write_marker(&root) {
             Ok(marker) => {
                 let mut c = self.sh.cfg.lock().unwrap();
-                c.sync_drive = Some(SyncDrive { uuid: d.uuid.clone(), label: d.label.clone(), marker });
+                let keep = c.sync_drive.as_ref().filter(|s| s.uuid.eq_ignore_ascii_case(&d.uuid)).map(|s| s.path.clone());
+                c.sync_drive = Some(SyncDrive { uuid: d.uuid.clone(), label: d.label.clone(), marker, path: keep.unwrap_or_else(|| config::DEFAULT_MIRROR_PATH.to_string()) });
+                for m in c.mirrors.iter_mut() {
+                    m.first_done = false;
+                }
                 self.sh.save_cfg(&c);
                 drop(c);
-                self.msg = Some(format!("{} is now the Mirror Drive.", d.label.clone().unwrap_or(d.uuid.clone())));
+                let mut text = format!("{} is now the Mirror Drive.", d.label.clone().unwrap_or(d.uuid.clone()));
+                text.push_str(&fs_warning(&d.fstype));
+                self.msg = Some(text);
                 self.sh.send(Cmd::SyncAll);
             }
             Err(e) => {
@@ -338,7 +564,7 @@ impl App {
                 c.mirrors.push(m);
                 self.sh.save_cfg(&c);
                 drop(c);
-                self.sh.send(Cmd::SyncOne { id, approve: None });
+                self.sh.send(Cmd::SyncOne { id, approve: None, first: None });
                 self.picker = None;
             }
             Err(e) => self.msg = Some(e),
@@ -351,7 +577,7 @@ impl App {
             ui.label(RichText::new("home storage mirror").color(MUTED));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.add(egui::Button::new(RichText::new("Quit").color(Color32::WHITE)).fill(Color32::from_rgb(150, 55, 55))).on_hover_text("Stops syncing and the web portal").clicked() {
-                    acts.push(Action::Quit);
+                    acts.push(Action::QuitRequest);
                 }
                 if let Some(ip) = web::local_ip() {
                     if !web::is_local_network(ip) {
@@ -400,7 +626,13 @@ impl App {
                             }
                         }
                         None => {
-                            ui.colored_label(BAD, format!("{name} is not connected. Mount the drive; syncing is paused until it is back."));
+                            ui.colored_label(BAD, format!("{name} is not mounted or not plugged in. Syncing is paused until it is back; nothing was deleted."));
+                            if drives::device_of(&sd.uuid).is_some() {
+                                ui.label(RichText::new("The drive is plugged in but not mounted (not opened yet by the system).").color(MUTED));
+                                if ui.button("Mount it").on_hover_text("Opens the drive the same way your file manager does. SLNAS then checks that it is the right one.").clicked() {
+                                    acts.push(Action::Mount(sd.uuid.clone()));
+                                }
+                            }
                         }
                     }
                 }
@@ -443,31 +675,54 @@ impl App {
         }
         for m in &cfg.mirrors {
             let st = status.get(&m.id).cloned().unwrap_or_default();
-            self.mirror_row(ui, m, &st, acts);
+            self.mirror_row(ui, m, &st, cfg.sync_drive.as_ref().map(|d| d.path.as_str()).unwrap_or(mirror::MIRROR_DIR), acts);
         }
     }
 
-    fn mirror_row(&self, ui: &mut egui::Ui, m: &Mirror, st: &MirrorStatus, acts: &mut Vec<Action>) {
+    fn mirror_row(&self, ui: &mut egui::Ui, m: &Mirror, st: &MirrorStatus, mirror_path: &str, acts: &mut Vec<Action>) {
+        let running_here = *self.sh.running.lock().unwrap() == Some(m.id);
         card(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label(RichText::new(&m.src_display).strong());
-                ui.label(RichText::new(format!("→ {}/{}", mirror::MIRROR_DIR, m.dest_name)).color(MUTED));
+                ui.label(RichText::new(format!("→ {}/{}", mirror_path, m.dest_name)).color(MUTED));
             });
+            if running_here {
+                self.progress_block(ui, acts);
+            }
+            if st.state == State::NeedsConfirm {
+                if let Some(p) = &st.preview {
+                    ui.colored_label(WARN, format!("This place on the Mirror Drive already has {} files. If you continue:", p.existing));
+                    ui.label(format!("- {} are identical and stay as they are.", p.identical));
+                    ui.label(format!("- {} are different and will be replaced by the version from the source.", p.replace));
+                    ui.label(format!("- {} are not in the source and will be deleted.", p.delete));
+                    ui.horizontal(|ui| {
+                        if ui.add(egui::Button::new("Continue").fill(Color32::from_rgb(150, 105, 30))).clicked() {
+                            acts.push(Action::SyncOne(m.id, Some(p.delete), Some(FirstChoice::Continue)));
+                        }
+                        if ui.button("Keep extra files").on_hover_text("Replace the different files and add new ones, but delete nothing.").clicked() {
+                            acts.push(Action::SyncOne(m.id, None, Some(FirstChoice::KeepExtras)));
+                        }
+                        ui.label(RichText::new("To cancel, use Remove or the Enabled box.").color(MUTED).small());
+                    });
+                }
+            }
             ui.horizontal_wrapped(|ui| {
                 let (name, col) = if m.enabled { (state_name(&st.state), state_color(&st.state)) } else { ("Disabled", MUTED) };
                 ui.label(RichText::new(name.to_string()).color(col).strong());
-                ui.label(RichText::new(&st.message).color(MUTED));
+                if !running_here {
+                    ui.label(RichText::new(&st.message).color(MUTED));
+                }
             });
             ui.label(RichText::new(format!("Last successful sync: {}", ago(st.last_ok))).color(MUTED).small());
             if st.state == State::NeedsApproval {
-                ui.colored_label(WARN, format!("{} deletions from the mirror are paused until you approve. If the original drive was unplugged or the folder emptied by mistake, do not approve.", st.pending_deletes));
+                ui.colored_label(WARN, format!("{} deletions from the mirror are paused until you approve. If the source drive was unplugged or the folder emptied by mistake, do not approve.", st.pending_deletes));
                 if ui.add(egui::Button::new("Approve and sync").fill(Color32::from_rgb(150, 105, 30))).clicked() {
-                    acts.push(Action::SyncOne(m.id, Some(st.pending_deletes)));
+                    acts.push(Action::SyncOne(m.id, Some(st.pending_deletes), None));
                 }
             }
             ui.horizontal(|ui| {
                 if ui.button("Sync now").clicked() {
-                    acts.push(Action::SyncOne(m.id, None));
+                    acts.push(Action::SyncOne(m.id, None, None));
                 }
                 let mut en = m.enabled;
                 if ui.checkbox(&mut en, "Enabled").changed() {
@@ -487,6 +742,151 @@ impl App {
                     }
                 });
             }
+        });
+    }
+
+    /// Live numbers of the sync that is running: overall bar, current file bar, and a Stop button.
+    fn progress_block(&self, ui: &mut egui::Ui, acts: &mut Vec<Action>) {
+        let p = &self.sh.progress;
+        let (ft, fd) = (p.files_total.load(Ordering::Relaxed), p.files_done.load(Ordering::Relaxed));
+        let (bt, bd) = (p.bytes_total.load(Ordering::Relaxed), p.bytes_done.load(Ordering::Relaxed));
+        let (cs, cd) = (p.cur_size.load(Ordering::Relaxed), p.cur_done.load(Ordering::Relaxed));
+        let name = p.cur_name.lock().unwrap().clone();
+        let stopping = p.stop.load(Ordering::Relaxed);
+        if ft == 0 {
+            ui.label(RichText::new("Comparing folders and checking what changed...").color(ACCENT));
+            ui.add(egui::ProgressBar::new(0.0).animate(true));
+        } else {
+            let frac = if bt > 0 { ((bd + cd) as f32 / bt as f32).min(1.0) } else { fd as f32 / ft as f32 };
+            ui.label(format!("File {} of {}  ·  {} of {}", (fd + 1).min(ft), ft, fmt_bytes(bd + cd), fmt_bytes(bt)));
+            ui.add(egui::ProgressBar::new(frac).show_percentage());
+            if !name.is_empty() {
+                let cf = if cs > 0 { (cd as f32 / cs as f32).min(1.0) } else { 1.0 };
+                ui.label(RichText::new(format!("{name}  ({} of {})", fmt_bytes(cd), fmt_bytes(cs))).color(MUTED).small());
+                ui.add(egui::ProgressBar::new(cf).desired_height(6.0));
+            }
+        }
+        if stopping {
+            ui.colored_label(WARN, "Stopping after this file. Nothing is left half-copied; the rest will be copied next time.");
+        } else if ui.button("Stop after this file").on_hover_text("Finishes the file being copied, then stops. Nothing is left half-copied.").clicked() {
+            acts.push(Action::StopSync);
+        }
+    }
+
+    fn status_tab(&mut self, ui: &mut egui::Ui, acts: &mut Vec<Action>) {
+        let cfg: Config = self.sh.cfg.lock().unwrap().clone();
+        let status = self.sh.status.lock().unwrap().clone();
+        let running = *self.sh.running.lock().unwrap();
+
+        ui.label(RichText::new("Mirroring").strong().size(16.0));
+        card(ui, |ui| {
+            match running.and_then(|id| cfg.mirrors.iter().find(|m| m.id == id)) {
+                Some(m) => {
+                    ui.label(RichText::new(format!("Syncing {}", m.src_display)).strong().color(ACCENT));
+                    self.progress_block(ui, acts);
+                }
+                None => {
+                    let busy = status.values().filter(|s| s.state == State::NeedsApproval || s.state == State::NeedsConfirm).count();
+                    if cfg.mirrors.is_empty() {
+                        ui.label(RichText::new("Nothing is mirrored yet.").color(MUTED));
+                    } else if cfg.paused {
+                        ui.colored_label(WARN, "Automatic sync is paused.");
+                    } else {
+                        ui.label(format!("Idle. Checking every {} min.", cfg.interval_secs / 60));
+                    }
+                    if busy > 0 {
+                        ui.colored_label(WARN, format!("{busy} folder(s) are waiting for your choice on the Mirror tab."));
+                    }
+                }
+            }
+            for m in &cfg.mirrors {
+                let st = status.get(&m.id).cloned().unwrap_or_default();
+                ui.horizontal_wrapped(|ui| {
+                    let (name, col) = if m.enabled { (state_name(&st.state), state_color(&st.state)) } else { ("Disabled", MUTED) };
+                    ui.label(RichText::new(name).color(col).strong());
+                    ui.label(&m.src_display);
+                    ui.label(RichText::new(format!("last good sync {}", ago(st.last_ok))).color(MUTED).small());
+                });
+            }
+        });
+
+        ui.label(RichText::new("Web portal activity").strong().size(16.0));
+        card(ui, |ui| {
+            let act = self.sh.activity.lock().unwrap().clone();
+            let conv = act.iter().filter(|a| a.kind == "Converting video").count();
+            ui.label(RichText::new(format!("Video conversions running: {conv} of {}", crate::transcode::MAX_CONVERSIONS)).color(MUTED));
+            if act.is_empty() {
+                ui.label(RichText::new("Nobody is downloading, streaming or uploading right now.").color(MUTED));
+            }
+            for a in &act {
+                let done = a.done.load(Ordering::Relaxed);
+                let share = cfg.shares.iter().find(|s| s.id == a.share).map(|s| s.name.clone()).unwrap_or_default();
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new(a.kind).strong());
+                    ui.label(format!("{}  ·  {}  ·  {}", a.what, share, if a.who.is_empty() { "unknown".to_string() } else { a.who.clone() }));
+                    ui.label(RichText::new(format!("{} so far", fmt_bytes(done))).color(MUTED).small());
+                });
+                if a.total > 0 {
+                    ui.add(egui::ProgressBar::new((done as f32 / a.total as f32).min(1.0)).desired_height(6.0));
+                }
+            }
+        });
+
+        ui.label(RichText::new("Drive space").strong().size(16.0));
+        card(ui, |ui| {
+            let mut uuids: Vec<(String, String)> = vec![];
+            if let Some(sd) = &cfg.sync_drive {
+                uuids.push((sd.uuid.clone(), "Mirror Drive".into()));
+            }
+            for m in &cfg.mirrors {
+                uuids.push((m.src_uuid.clone(), format!("Source of {}", m.src_display)));
+            }
+            for s in &cfg.shares {
+                uuids.push((s.uuid.clone(), format!("Shared: {}", s.name)));
+            }
+            let mut shown: Vec<String> = vec![];
+            for (u, why) in uuids {
+                if shown.iter().any(|x| x.eq_ignore_ascii_case(&u)) {
+                    continue;
+                }
+                shown.push(u.clone());
+                match self.drives.iter().find(|d| d.uuid.eq_ignore_ascii_case(&u) && d.plain_root) {
+                    Some(d) => {
+                        let name = d.label.clone().unwrap_or_else(|| d.mount_point.display().to_string());
+                        if let Some((t, a)) = mirror::free_space_of(&d.mount_point) {
+                            let used = t.saturating_sub(a);
+                            ui.label(format!("{name}  ({why})"));
+                            ui.add(egui::ProgressBar::new(if t > 0 { used as f32 / t as f32 } else { 0.0 }).text(format!("{} used of {}  ·  {} free", fmt_bytes(used), fmt_bytes(t), fmt_bytes(a))));
+                        }
+                    }
+                    None => {
+                        ui.horizontal(|ui| {
+                            ui.colored_label(BAD, "Not connected");
+                            ui.label(why);
+                        });
+                    }
+                }
+            }
+            if shown.is_empty() {
+                ui.label(RichText::new("No drives are in use yet.").color(MUTED));
+            }
+        });
+
+        ui.label(RichText::new("Recent activity").strong().size(16.0));
+        card(ui, |ui| {
+            let hist = self.sh.history.lock().unwrap().clone();
+            if hist.is_empty() {
+                ui.label(RichText::new("Nothing has happened since SLNAS started.").color(MUTED));
+            }
+            for h in hist.iter().take(20) {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new(utc(h.when)).monospace().color(MUTED));
+                    ui.label(RichText::new(state_name(&h.state)).color(state_color(&h.state)).strong());
+                    ui.label(&h.name);
+                    ui.label(RichText::new(format!("copied {}, removed {}{}", h.copied, h.deleted, if h.problems > 0 { format!(", {} problems", h.problems) } else { String::new() })).color(MUTED));
+                });
+            }
+            ui.label(RichText::new("This list is kept in memory and starts empty each time SLNAS opens. Times are UTC.").color(MUTED).small());
         });
     }
 
@@ -528,9 +928,14 @@ impl App {
                         retype = Some((sh.id, k));
                     }
                     match drives::resolve(&self.drives, &sh.uuid, &sh.rel) {
-                        Ok(_) => ui.colored_label(OK, "Available"),
-                        Err(_) => ui.colored_label(BAD, "Not connected"),
-                    };
+                        Ok(_) => { ui.colored_label(OK, "Available"); }
+                        Err(_) => {
+                            ui.colored_label(BAD, "Not connected");
+                            if drives::device_of(&sh.uuid).is_some() && ui.button("Mount drive").on_hover_text("Opens the drive the same way your file manager does.").clicked() {
+                                acts.push(Action::Mount(sh.uuid.clone()));
+                            }
+                        }
+                    }
                 });
                 ui.label(RichText::new(&sh.display).color(MUTED));
                 ui.label(RichText::new(sh.kind.blurb()).color(MUTED).small());
@@ -590,7 +995,7 @@ impl App {
         let sd = self.sh.cfg.lock().unwrap().sync_drive.clone();
         ui.label(RichText::new("Drives").strong().size(16.0));
         ui.label(RichText::new("The Mirror Drive holds an automatic copy of the folders you choose to mirror. Pick a drive that is not your main one, ideally an external drive you can unplug. Folders to mirror can live on any drive, including the operating system drive. SLNAS writes a small marker file on the Mirror Drive so it can never mistake it for an empty folder.").color(MUTED));
-        ui.label(RichText::new("A mirror is not a backup: if a file is deleted or damaged on the original, the mirror copy follows within minutes. Keep a separate copy of anything important, for example on a drive that is usually unplugged.").color(WARN));
+        ui.label(RichText::new("A mirror is not a backup: if a file is deleted or damaged in the source, the mirror copy follows within minutes. Keep a separate copy of anything important, for example by unplugging the Mirror Drive (use Safe unmount) and keeping it somewhere safe.").color(WARN));
         let mut seen: Vec<String> = vec![];
         let mut hidden = 0;
         let list = self.drives.clone();
@@ -631,6 +1036,18 @@ impl App {
                 }
                 if is_sync {
                     ui.colored_label(OK, "This is the Mirror Drive");
+                    if let Some(sdc) = &sd {
+                        let mut edit = self.path_edit.clone().unwrap_or_else(|| sdc.path.clone());
+                        ui.horizontal(|ui| {
+                            ui.label("Folder for the copies on this drive:");
+                            ui.add(egui::TextEdit::singleline(&mut edit).desired_width(220.0));
+                            if edit != sdc.path && ui.button("Use this folder").clicked() {
+                                acts.push(Action::SetMirrorPath(edit.clone()));
+                            }
+                        });
+                        self.path_edit = if edit == sdc.path { None } else { Some(edit) };
+                        ui.label(RichText::new("Changing it starts a fresh copy in the new folder; the old folder is left as it is, which also lets you keep a dated snapshot.").color(MUTED).small());
+                    }
                 } else if is_os {
                     ui.colored_label(MUTED, "Folders can be mirrored from here, but this drive cannot be the Mirror Drive.");
                 } else if !is_usable_dest(d) {
@@ -638,10 +1055,46 @@ impl App {
                 } else if ui.button("Use as Mirror Drive").clicked() {
                     acts.push(Action::UseDrive(d.clone()));
                 }
+                if !is_os && !is_sys {
+                    if ui.button("Safe unmount").on_hover_text("Stops anything using the drive, finishes writing, and tells you when it is safe to unplug.").clicked() {
+                        acts.push(Action::Unmount(d.clone()));
+                    }
+                }
+                let w = fs_warning(&d.fstype);
+                if !w.is_empty() {
+                    ui.label(RichText::new(w.trim()).color(WARN).small());
+                }
                 ui.label(RichText::new(format!("Details: {}  ·  {}  ·  ID {}", d.fstype, d.mount_point.display(), d.uuid)).small().color(MUTED));
             });
         }
-        if seen.is_empty() {
+        // Drives SLNAS already uses (Mirror Drive, shared folders) that are plugged in but not mounted.
+        let cfg_now = self.sh.cfg.lock().unwrap().clone();
+        let mut known: Vec<(String, String)> = vec![];
+        if let Some(s) = &cfg_now.sync_drive {
+            known.push((s.uuid.clone(), format!("Mirror Drive {}", s.label.clone().unwrap_or_default())));
+        }
+        for sh in &cfg_now.shares {
+            known.push((sh.uuid.clone(), format!("Drive of the shared folder {}", sh.name)));
+        }
+        let mut listed: Vec<String> = vec![];
+        for (u, why) in known {
+            if seen.iter().any(|x| x.eq_ignore_ascii_case(&u)) || listed.iter().any(|x| x.eq_ignore_ascii_case(&u)) {
+                continue;
+            }
+            listed.push(u.clone());
+            card(ui, |ui| {
+                ui.label(RichText::new(why.trim()).strong());
+                if drives::device_of(&u).is_some() {
+                    ui.colored_label(WARN, "Plugged in but not mounted.");
+                    if ui.button("Mount").on_hover_text("Opens the drive the same way your file manager does. SLNAS then checks that it is the right one.").clicked() {
+                        acts.push(Action::Mount(u.clone()));
+                    }
+                } else {
+                    ui.colored_label(BAD, "Not plugged in.");
+                }
+            });
+        }
+        if seen.is_empty() && listed.is_empty() {
             ui.colored_label(WARN, "No drives found. External drives must be mounted (opened in your file manager) to appear here.");
         }
         if hidden > 0 {
@@ -853,6 +1306,12 @@ impl App {
             ui.label(RichText::new("How it works").strong());
             ui.label("Every few minutes SLNAS compares each chosen folder with its copy on the Mirror Drive and copies only what is new or changed. Files removed from the source are removed from the mirror. If the source drive is missing, or a large share of files would suddenly be deleted, nothing is deleted until you approve.");
             ui.add_space(6.0);
+            ui.label(RichText::new("Source and Mirror").strong());
+            ui.label("The Source is the folder you copy from. The Mirror is the drive that holds the copies. A mirror is not a backup on its own: unplug the Mirror Drive after a sync (use Safe unmount in the Drives tab) and it becomes one.");
+            ui.add_space(6.0);
+            ui.label(RichText::new("Starting SLNAS automatically").strong());
+            ui.label("SLNAS does not set this up for you (it never writes outside its own folder). Most desktop environments, such as KDE Plasma, GNOME, Xfce, Cinnamon and MATE, can start a program at login: open their settings (often called Startup Applications or Autostart) and add the SLNAS AppImage file there.");
+            ui.add_space(6.0);
             ui.label(RichText::new("Where things are stored").strong());
             ui.label(format!("Settings and certificate live next to the app, in: {}", self.sh.data_dir.display()));
         });
@@ -893,6 +1352,7 @@ impl eframe::App for App {
             ui.add_space(4.0);
             ui.horizontal(|ui| {
                 ui.selectable_value(&mut self.tab, Tab::Mirror, "Mirror");
+                ui.selectable_value(&mut self.tab, Tab::Status, "Status");
                 ui.selectable_value(&mut self.tab, Tab::Sharing, "Sharing");
                 ui.selectable_value(&mut self.tab, Tab::Drives, "Drives");
                 ui.selectable_value(&mut self.tab, Tab::Accounts, "Accounts");
@@ -911,6 +1371,7 @@ impl eframe::App for App {
         egui::CentralPanel::default().show(ui, |ui| {
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| match self.tab {
                 Tab::Mirror => self.mirror_tab(ui, &mut acts),
+                Tab::Status => self.status_tab(ui, &mut acts),
                 Tab::Sharing => self.sharing_tab(ui, &mut acts),
                 Tab::Drives => self.drives_tab(ui, &mut acts),
                 Tab::Accounts => self.accounts_tab(ui),
@@ -934,6 +1395,10 @@ impl eframe::App for App {
             egui::Window::new("Remove folder?").collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(&ctx, |ui| {
                 ui.set_max_width(420.0);
                 ui.label("This stops mirroring the folder. The copy already on the Mirror Drive is kept; delete it yourself if you do not want it.");
+                if *self.sh.running.lock().unwrap() == Some(id) {
+                    let name = self.sh.progress.cur_name.lock().unwrap().clone();
+                    ui.colored_label(WARN, format!("A sync of this folder is running right now. It will finish the file it is copying{} and then stop. Nothing is left half-copied.", if name.is_empty() { String::new() } else { format!(" ({name}: {} of {})", fmt_bytes(self.sh.progress.cur_done.load(Ordering::Relaxed)), fmt_bytes(self.sh.progress.cur_size.load(Ordering::Relaxed))) }));
+                }
                 ui.horizontal(|ui| {
                     if ui.button("Remove").clicked() {
                         acts.push(Action::Remove(id));
@@ -959,6 +1424,66 @@ impl eframe::App for App {
                     }
                 });
             });
+        }
+        if let Some(d) = self.confirm_reuse.clone() {
+            egui::Window::new("Use this drive again?").collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(&ctx, |ui| {
+                ui.set_max_width(440.0);
+                ui.label(format!("{} was used by SLNAS before (it carries SLNAS's marker file). Use it again as the Mirror Drive?", d.label.clone().unwrap_or_else(|| d.mount_point.display().to_string())));
+                ui.label(RichText::new("Nothing on it is deleted just by choosing it. Before the first sync into a folder that already has files, you are shown what would be replaced or deleted.").color(MUTED));
+                ui.horizontal(|ui| {
+                    if ui.button("Use it again").clicked() {
+                        acts.push(Action::ConfirmReuse(d.clone()));
+                        self.confirm_reuse = None;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        self.confirm_reuse = None;
+                    }
+                });
+            });
+        }
+        if self.quit_dialog {
+            if self.sh.running.lock().unwrap().is_none() {
+                self.quit_dialog = false;
+                acts.push(Action::Quit);
+            } else {
+                egui::Window::new("A sync is running").collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(&ctx, |ui| {
+                    ui.set_max_width(460.0);
+                    let p = &self.sh.progress;
+                    let name = p.cur_name.lock().unwrap().clone();
+                    ui.label(format!("Copying {}: {} of {}.", if name.is_empty() { "files".to_string() } else { name }, fmt_bytes(p.cur_done.load(Ordering::Relaxed)), fmt_bytes(p.cur_size.load(Ordering::Relaxed))));
+                    ui.label(RichText::new("Quitting never leaves a half-written file. Choose how to quit:").color(MUTED));
+                    ui.horizontal(|ui| {
+                        if ui.button("Wait for the sync to finish, then quit").clicked() {
+                            self.quit_pending = true;
+                            self.quit_dialog = false;
+                        }
+                        if ui.button("Stop after this file, then quit").clicked() {
+                            p.stop.store(true, Ordering::Relaxed);
+                            self.quit_pending = true;
+                            self.quit_dialog = false;
+                        }
+                        if ui.button("Keep running").clicked() {
+                            self.quit_dialog = false;
+                        }
+                    });
+                });
+            }
+        }
+        if self.quit_pending {
+            if self.sh.running.lock().unwrap().is_none() {
+                acts.push(Action::Quit);
+            } else {
+                egui::Window::new("Quitting").collapsible(false).resizable(false).anchor(egui::Align2::CENTER_BOTTOM, [0.0, -20.0]).show(&ctx, |ui| {
+                    let p = &self.sh.progress;
+                    ui.label(format!("Finishing the current sync before quitting ({} of {} on this file)...", fmt_bytes(p.cur_done.load(Ordering::Relaxed)), fmt_bytes(p.cur_size.load(Ordering::Relaxed))));
+                    if ui.button("Cancel quitting").clicked() {
+                        self.quit_pending = false;
+                    }
+                });
+            }
+        }
+        if self.unmount.is_some() {
+            self.unmount_dialog(&ctx);
         }
         if let Some(name) = self.acc_confirm_del.clone() {
             egui::Window::new("Delete this account?").collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(&ctx, |ui| {

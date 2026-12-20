@@ -336,6 +336,7 @@ async fn convert_path(State(p): State<Portal>, headers: HeaderMap, UrlPath((id, 
     let Some(_) = p.user(&headers) else { return werr(StatusCode::UNAUTHORIZED, "Please sign in again.") };
     let Some(ff) = p.ffmpeg.clone() else { return werr(StatusCode::NOT_FOUND, "Video conversion is not available in this build.") };
     let Some(share) = p.sh.cfg.lock().unwrap().shares.iter().find(|s| s.id == id).cloned() else { return werr(StatusCode::NOT_FOUND, "That folder is not shared.") };
+    let who = p.user(&headers).map(|u| u.0).unwrap_or_default();
     if !browse::has_player(share.kind) {
         return werr(StatusCode::NOT_FOUND, "Not found.");
     }
@@ -354,13 +355,22 @@ async fn convert_path(State(p): State<Portal>, headers: HeaderMap, UrlPath((id, 
         Ok(Err(BrowseErr::NotConnected)) => return werr(StatusCode::SERVICE_UNAVAILABLE, "This folder is not connected right now."),
         _ => return werr(StatusCode::NOT_FOUND, "Not found."),
     };
+    let share_id = id;
+    let file_name = file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let Ok(slot) = p.convert.clone().try_acquire_owned() else {
         return werr(StatusCode::SERVICE_UNAVAILABLE, "The server is already converting other videos. Try again in a moment.");
     };
     let copy = crate::transcode::probe(&ff, &file).await.is_some_and(|x| x.video_ok());
     match crate::transcode::start(&ff, &file, q.ss.unwrap_or(0).min(86400 * 3), copy, slot) {
         Ok(stream) => {
-            let mut r = Response::new(axum::body::Body::from_stream(stream));
+            use futures_util::StreamExt as _;
+            let act = p.sh.begin("Converting video", &who, share_id, &file_name, 0);
+            let mut r = Response::new(axum::body::Body::from_stream(stream.map(move |c| {
+                if let Ok(b) = &c {
+                    act.add(b.len() as u64);
+                }
+                c
+            })));
             r.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("video/mp4"));
             r.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
             r.headers_mut().insert("content-security-policy", HeaderValue::from_static("sandbox"));
@@ -631,7 +641,8 @@ async fn browse_inner(p: Portal, headers: HeaderMap, id: u32, rest: String, q: D
         }
         Target::File(path, len) => {
             let name = segs.last().cloned().unwrap_or_default();
-            serve_file(&path, len, &name, &headers, q.dl.is_some()).await
+            let act = p.sh.begin(if q.dl.is_some() { "Download" } else { "Viewing / streaming" }, &user, share.id, &name, len);
+            serve_file(&path, len, &name, &headers, q.dl.is_some(), Some(act)).await
         }
     }
 }
@@ -716,7 +727,8 @@ fn acts(can_edit: bool, name: &str) -> String {
 
 static MANAGE_JS: &str = include_str!("../assets/manage.js");
 
-async fn serve_file(path: &std::path::Path, len: u64, name: &str, headers: &HeaderMap, force_download: bool) -> Response {
+async fn serve_file(path: &std::path::Path, len: u64, name: &str, headers: &HeaderMap, force_download: bool, act: Option<crate::mirror::ActivityGuard>) -> Response {
+    use futures_util::StreamExt as _;
     use tokio::io::{AsyncReadExt, AsyncSeekExt};
     let (ctype, can_inline) = browse::mime(name);
     let inline = can_inline && !force_download;
@@ -733,7 +745,12 @@ async fn serve_file(path: &std::path::Path, len: u64, name: &str, headers: &Head
         return msg_page(StatusCode::INTERNAL_SERVER_ERROR, "Could not read that file.");
     }
     let n = if len == 0 { 0 } else { end - start + 1 };
-    let body = axum::body::Body::from_stream(tokio_util::io::ReaderStream::new(f.take(n)));
+    let body = axum::body::Body::from_stream(tokio_util::io::ReaderStream::new(f.take(n)).map(move |c| {
+        if let (Ok(b), Some(a)) = (&c, &act) {
+            a.add(b.len() as u64);
+        }
+        c
+    }));
     let mut r = Response::new(body);
     *r.status_mut() = status;
     let h = r.headers_mut();
@@ -890,12 +907,15 @@ async fn w_upload(State(p): State<Portal>, headers: HeaderMap, UrlPath(id): UrlP
         Err(e) => return werr(StatusCode::CONFLICT, &format!("Could not start the upload: {e}")),
     };
     let mut got = 0u64;
+    let who = p.user(&headers).map(|u| u.0).unwrap_or_default();
+    let act = p.sh.begin("Upload", &who, id, &name, len);
     let mut stream = body.into_data_stream();
     let mut fail: Option<String> = None;
     while let Some(chunk) = stream.next().await {
         match chunk {
             Ok(c) => {
                 got += c.len() as u64;
+                act.add(c.len() as u64);
                 if got > len {
                     fail = Some("The file was larger than announced.".into());
                     break;

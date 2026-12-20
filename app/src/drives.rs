@@ -268,6 +268,77 @@ pub fn write_marker(drive_root: &Path) -> Result<String, DriveError> {
     Ok(id)
 }
 
+/// Device node of a drive by filesystem UUID, whether or not it is mounted.
+pub fn device_of(uuid: &str) -> Option<PathBuf> {
+    if uuid.is_empty() || uuid.contains('/') || uuid.starts_with('.') {
+        return None;
+    }
+    fs::canonicalize(Path::new("/dev/disk/by-uuid").join(uuid)).ok()
+}
+
+/// Run udisksctl (the same service file managers use). Returns the text it printed, or a plain-words reason.
+fn udisks(args: &[&str]) -> Result<String, String> {
+    let out = std::process::Command::new("udisksctl")
+        .args(args)
+        .arg("--no-user-interaction")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|e| {
+            if e.kind() == io::ErrorKind::NotFound {
+                "This computer has no udisksctl command, so SLNAS cannot do this. Use your file manager instead.".to_string()
+            } else {
+                format!("Could not run udisksctl: {e}")
+            }
+        })?;
+    let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)).trim().to_string();
+    if out.status.success() {
+        return Ok(text);
+    }
+    let low = text.to_lowercase();
+    Err(if low.contains("busy") {
+        "Something is still using this drive (a file manager window, a terminal inside it, or a program with a file open). Close it and try again.".to_string()
+    } else if low.contains("not authorized") || low.contains("authentication") || low.contains("polkit") {
+        format!("Your desktop wants a password for this action, and SLNAS never asks for one. Do it from your file manager instead. ({text})")
+    } else {
+        text
+    })
+}
+
+/// Mount a drive that SLNAS already knows (the caller checks that). Returns where it was mounted.
+pub fn mount(uuid: &str) -> Result<String, String> {
+    let dev = device_of(uuid).ok_or("The drive is not plugged in.")?;
+    udisks(&["mount", "-b", &dev.to_string_lossy()])
+}
+
+/// The whole disk a partition belongs to (itself when it is already a disk).
+fn parent_disk(dev: &Path) -> Option<PathBuf> {
+    let name = dev.file_name()?.to_str()?;
+    let sys = fs::canonicalize(Path::new("/sys/class/block").join(name)).ok()?;
+    let disk = if sys.join("partition").exists() { sys.parent()?.to_path_buf() } else { sys };
+    Some(Path::new("/dev").join(disk.file_name()?))
+}
+
+/// Unmount a drive (and power it off when it is an external disk with nothing else mounted from it).
+pub fn unmount(d: &Drive) -> Result<String, String> {
+    if d.mount_point == Path::new("/") || crate::config::is_system_path(&d.mount_point) || !d.plain_root {
+        return Err("This drive is part of the operating system and cannot be unmounted here.".into());
+    }
+    udisks(&["unmount", "-b", &d.dev.to_string_lossy()])?;
+    let mut note = "Unmounted.".to_string();
+    if is_external(&d.dev) == Some(true) {
+        if let Some(disk) = parent_disk(&d.dev) {
+            let still = list_drives().iter().any(|o| parent_disk(&o.dev).as_deref() == Some(disk.as_path()));
+            if !still {
+                match udisks(&["power-off", "-b", &disk.to_string_lossy()]) {
+                    Ok(_) => note = "Unmounted and powered off.".into(),
+                    Err(e) => note = format!("Unmounted. (Power-off was not possible: {e})"),
+                }
+            }
+        }
+    }
+    Ok(note)
+}
+
 /// The gate every sync must pass for BOTH source and destination before touching any file.
 pub fn ensure_ready(drives: &[Drive], uuid: &str, rel: &str, expected_marker: &str) -> Result<PathBuf, DriveError> {
     let dir = resolve(drives, uuid, rel)?;
