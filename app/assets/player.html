@@ -1,0 +1,52 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SLNAS - {{TITLE}}</title>
+<link rel="stylesheet" href="/assets/portal.css">
+</head>
+<body>
+<div class="wrap">
+<div class="top">
+<a class="logo" href="/">SLNAS</a>
+<span class="sp"></span>
+<span class="who">Signed in as <b>{{NAME}}</b> ({{ROLE}})</span>
+<form method="post" action="/logout"><button class="quiet" type="submit">Sign out</button></form>
+</div>
+<div class="crumbs">{{CRUMBS}}</div>
+<div class="panel player">
+<h2 class="ptitle">{{TITLE}}</h2>
+{{MEDIA}}
+<div class="err" id="err" hidden>This browser cannot play this file format. Use Download and open it with a media player.</div>
+<div class="ctrl">
+{{PREV}}
+{{NEXT}}
+<label class="auto"><input type="checkbox" id="auto"> Play next automatically</label>
+<span class="sp"></span>
+<a class="btn quiet" href="{{DOWNLOAD}}">Download</a>
+</div>
+</div>
+<div class="panel list">
+<div class="lhead">In this folder</div>
+{{LIST}}
+</div>
+</div>
+<script>
+(function(){
+var m=document.getElementById('m'),a=document.getElementById('auto'),next=m.getAttribute('data-next');
+try{a.checked=localStorage.getItem('slnas-auto')!=='0';}catch(e){a.checked=true;}
+a.addEventListener('change',function(){try{localStorage.setItem('slnas-auto',a.checked?'1':'0');}catch(e){}});
+m.addEventListener('ended',function(){if(a.checked&&next){location.href=next;}});
+if(window.SLNAS_CONVERT){var sk=document.getElementById('sk'),sl=document.getElementById('sl'),off=0,drag=false;
+function f(t){t=Math.floor(t);var h=Math.floor(t/3600),mm=Math.floor(t%3600/60),s=t%60;return(h?h+':'+('0'+mm).slice(-2):mm)+':'+('0'+s).slice(-2)}
+function lab(){sl.textContent=f(off+(m.currentTime||0))+(sk.max>0?' / '+f(sk.max):'')}
+sk.addEventListener('input',function(){drag=true;sl.textContent=f(sk.value)+(sk.max>0?' / '+f(sk.max):'')});
+sk.addEventListener('change',function(){drag=false;off=parseInt(sk.value,10);m.src=window.SLNAS_CONVERT+'?ss='+off;m.play()});
+m.addEventListener('timeupdate',function(){if(!drag){sk.value=off+m.currentTime;lab()}});
+if(!(+sk.max>0)){sk.hidden=true}}
+m.addEventListener('error',function(){document.getElementById('err').hidden=false;});
+})();
+</script>
+</body>
+</html>

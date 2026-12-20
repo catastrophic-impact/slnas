@@ -1,0 +1,23 @@
+- Project started: scope and architecture decided on paper (Rust AppImage NAS with web UI, mirror, shares); no code yet.
+- Created slnas-box (Ubuntu 22.04) with Rust toolchain; no app code yet.
+- Hello-world HTTPS dark-theme server sources and AppImage build script written (not yet built).
+- Hello-world HTTPS server compiled and tested (dark page, self-signed cert beside binary, clean shutdown).
+- First portable AppImage built (hello-world HTTPS portal); config/cert stored next to the AppImage.
+- Drive identity module (UUID-based, marker-file gate, path-escape checks) with unit tests; AppImage gained --list-drives.
+- Native dark admin window (drives, sync drive, folder list, status, approve/pause, Quit); incremental mirror engine with safety guards; AppImage rebuilt.
+- Deletion-safety review: mount-boundary guard, bounded approvals, symlink guards, more failure tests.
+- Wording: "sync drive" is now "Mirror Drive"; Drives tab marks the operating system drive, shows Internal/External and tidier details.
+- Accounts tab (Viewer/Editor, generated passwords, enable/disable, delete); lockout after 5 wrong passwords; portal now accepts only local-network connections.
+- Portal login page with sessions and sign out; Logs tab lists failed logins; removed the top "not a backup" banner (note kept in the Drives tab).
+- Sharing tab: choose folders and a type (Data, Video, Music, Emulation, Storage); the portal home page lists them. Removed glyphs the font could not draw.
+- Portal can now browse shared folders and download files (with seeking for video/audio); dotfiles hidden; web pages in shares are download-only.
+- Accounts: you type every password (no rules), and can show and change it later in the Accounts tab; the password generator is gone.
+- Firewall tab: detects ufw or firewalld and shows copy-paste commands to allow the portal from your local network, turn the firewall on, and undo.
+- Dark audio/video player page with previous/next, auto-play-next and track list; Play buttons in Video, Music and Storage folders.
+- Emulation folders can now play games in the browser (EmulatorJS bundled, works offline): NES, SNES, Game Boy family, GBA, N64, DS, PlayStation, PSP, Genesis, Master System, Game Gear, PC Engine, Atari 2600/5200/7800/Lynx, Neo Geo Pocket, WonderSwan, Virtual Boy, ColecoVision.
+- Fixed the Copy buttons in the Firewall tab (they did not reach the clipboard).
+- Storage folders: Editors can upload (keeps both on name clash), make folders, rename and delete from the web portal; deletes go to a hidden trash that you empty in the Sharing tab.
+- Own certificate authority: optional "Set up this device" page (port 8080) removes the browser warning; the warning page still works. Certificates renew automatically; Network tab has a Reset button.
+- Firewall tab is now the Network tab and its commands also cover port 8080.
+- Emulation: BIOS files (put them in a BIOS folder, named like psx.bin) and .cue/.bin disc games.
+- Videos with sound or picture formats browsers cannot play (for example E-AC3 audio, HEVC) are now converted on the server while streaming; every video has a "Play a converted version" link. ffmpeg (GPLv3 static build) is bundled; the AppImage is about 75 MB.

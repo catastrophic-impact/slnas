@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=SLNAS
+Comment=Home NAS portal
+Exec=slnas
+Icon=slnas
+Terminal=false
+Categories=Network;FileTools;

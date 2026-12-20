@@ -1,0 +1,26 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SLNAS - Sign in</title>
+<link rel="stylesheet" href="/assets/portal.css">
+</head>
+<body>
+<div class="center">
+<main class="card">
+<h1>SLNAS</h1>
+<p>Sign in to your home storage.</p>
+{{ERR}}
+<form method="post" action="/login">
+<label for="n">Name</label>
+<input id="n" name="name" autocomplete="username" autocapitalize="none" autocorrect="off" spellcheck="false" required autofocus>
+<label for="p">Password</label>
+<input id="p" name="password" type="password" autocomplete="current-password" required>
+<button class="wide" type="submit">Sign in</button>
+</form>
+<p class="login-extra"><a href="/setup">Set up this device</a> to stop the certificate warning</p>
+</main>
+</div>
+</body>
+</html>

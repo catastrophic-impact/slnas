@@ -1,0 +1,45 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SLNAS - Set up this device</title>
+<link rel="stylesheet" href="/assets/portal.css">
+</head>
+<body>
+<div class="wrap">
+<div class="top"><a class="logo" href="{{PORTAL}}">SLNAS</a></div>
+<div class="panel steps">
+<h2>Set up this device (optional)</h2>
+<p>Your browser shows a security warning for this server because SLNAS makes its own certificate. Everything works if you click through the warning each time. If you would rather not see it, install the SLNAS certificate once on this device. It is only trusted for addresses on home and office networks, never for websites on the internet.</p>
+<p><a class="btn" href="/ca.crt">Download the certificate</a> <a class="btn quiet" href="{{PORTAL}}">Skip, open the portal</a></p>
+<h3>iPhone or iPad</h3>
+<ol>
+<li>Open this page in Safari and tap Download the certificate, then Allow.</li>
+<li>Open Settings, tap Profile Downloaded near the top, then Install.</li>
+<li>Open Settings, General, About, Certificate Trust Settings, and switch on SLNAS Local CA.</li>
+</ol>
+<h3>Android</h3>
+<ol>
+<li>Download the certificate.</li>
+<li>Open Settings and search for "CA certificate" (usually under Security, Encryption and credentials, Install a certificate).</li>
+<li>Choose CA certificate, confirm the warning, and pick the downloaded file.</li>
+</ol>
+<p>Some Android apps and browsers ignore certificates you add. If the warning stays, just continue past it.</p>
+<h3>Windows</h3>
+<ol>
+<li>Download the certificate and open it, then choose Install Certificate.</li>
+<li>Pick Current User, then "Place all certificates in the following store", Browse, Trusted Root Certification Authorities.</li>
+</ol>
+<h3>Mac</h3>
+<ol>
+<li>Download the certificate and open it. Keychain Access opens.</li>
+<li>Find SLNAS Local CA, open it, expand Trust, and set "When using this certificate" to Always Trust.</li>
+</ol>
+<h3>Linux</h3>
+<p>Firefox: Settings, Privacy and Security, View Certificates, Authorities, Import. Chrome and Brave: Settings, Privacy and security, Security, Manage certificates, Authorities, Import. Most other tools use your system certificate folder.</p>
+<p class="note">If the server owner resets certificates, repeat these steps with the new file.</p>
+</div>
+</div>
+</body>
+</html>

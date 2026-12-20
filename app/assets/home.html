@@ -1,0 +1,22 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SLNAS</title>
+<link rel="stylesheet" href="/assets/portal.css">
+</head>
+<body>
+<div class="wrap">
+<div class="top">
+<h1>SLNAS</h1>
+<span class="sp"></span>
+<span class="who">Signed in as <b>{{NAME}}</b> ({{ROLE}})</span>
+<form method="post" action="/logout"><button class="quiet" type="submit">Sign out</button></form>
+</div>
+<div class="panel">
+{{FOLDERS}}
+</div>
+</div>
+</body>
+</html>

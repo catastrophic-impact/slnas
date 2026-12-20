@@ -1,0 +1,101 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SLNAS - {{TITLE}}</title>
+<link rel="stylesheet" href="/assets/portal.css">
+</head>
+<body>
+<div class="wrap">
+<div class="top">
+<a class="logo" href="/">SLNAS</a>
+<span class="sp"></span>
+<span class="who">Signed in as <b>{{NAME}}</b> ({{ROLE}})</span>
+<form method="post" action="/logout"><button class="quiet" type="submit">Sign out</button></form>
+</div>
+<div class="crumbs">{{CRUMBS}}</div>
+<div class="panel player">
+<h2 class="ptitle">{{TITLE}}</h2>
+<div class="gamebox"><div id="game"></div></div>
+<div class="err" id="threads" hidden>This system needs a fully secure connection that this page does not have right now, so it may not start. Other systems are not affected.</div>
+<div class="err" id="biosnote" {{BIOSHIDE}}>{{BIOSNOTE}}</div>
+<div class="err" id="loadmsg" hidden></div>
+<div class="ctrl">
+<a class="btn quiet" href="{{BACK}}">Back to the folder</a>
+<a class="btn quiet" href="{{CHANGE}}">Wrong system? Change</a>
+<span class="sp"></span>
+<span class="who">{{SYSTEM}}. Saves stay in this browser.</span>
+</div>
+</div>
+</div>
+<script>
+window.EJS_player = '#game';
+window.EJS_core = {{CORE}};
+window.EJS_gameUrl = {{GAME}};
+window.EJS_gameName = {{GAMENAME}};
+window.EJS_pathtodata = '/ejs/';
+window.EJS_color = '#5b9cff';
+window.EJS_startOnLoaded = false;
+window.EJS_disableLocalStorage = false;
+window.EJS_Buttons = { netplay: { visible: false } };
+if ({{BIOS}}) { window.EJS_biosUrl = {{BIOS}}; }
+window.EJS_threads = {{THREADS}} && window.crossOriginIsolated === true;
+if ({{THREADS}} && window.crossOriginIsolated !== true) { document.getElementById('threads').hidden = false; }
+function loadEmulator() { var s = document.createElement('script'); s.src = '/ejs/loader.js'; document.body.appendChild(s); }
+if (!{{CUE}}) { loadEmulator(); } else { prepareDisc(); }
+
+// A .cue sheet names its .bin files. Fetch them and pack everything into one zip in memory for the emulator.
+function prepareDisc() {
+  var note = document.getElementById('loadmsg');
+  function fail(t) { note.textContent = t; note.hidden = false; }
+  var crcT = (function () { var t = [], c, n, k; for (n = 0; n < 256; n++) { c = n; for (k = 0; k < 8; k++) c = c & 1 ? 0xEDB88320 ^ (c >>> 1) : c >>> 1; t[n] = c >>> 0; } return t; })();
+  function crc32(u8) { var c = 0xFFFFFFFF; for (var i = 0; i < u8.length; i++) c = crcT[(c ^ u8[i]) & 255] ^ (c >>> 8); return (c ^ 0xFFFFFFFF) >>> 0; }
+  function zipStore(files) {
+    var parts = [], central = [], off = 0, enc = new TextEncoder();
+    files.forEach(function (f) {
+      var nm = enc.encode(f.name), crc = crc32(f.data), h = new DataView(new ArrayBuffer(30));
+      h.setUint32(0, 0x04034b50, true); h.setUint16(4, 20, true); h.setUint16(6, 0x0800, true); h.setUint16(8, 0, true);
+      h.setUint32(14, crc, true); h.setUint32(18, f.data.length, true); h.setUint32(22, f.data.length, true); h.setUint16(26, nm.length, true);
+      parts.push(h.buffer, nm, f.data);
+      var c = new DataView(new ArrayBuffer(46));
+      c.setUint32(0, 0x02014b50, true); c.setUint16(4, 20, true); c.setUint16(6, 20, true); c.setUint16(8, 0x0800, true);
+      c.setUint32(16, crc, true); c.setUint32(20, f.data.length, true); c.setUint32(24, f.data.length, true); c.setUint16(28, nm.length, true); c.setUint32(42, off, true);
+      central.push(c.buffer, nm);
+      off += 30 + nm.length + f.data.length;
+    });
+    var csize = 0; central.forEach(function (p) { csize += p.byteLength || p.length; });
+    var e = new DataView(new ArrayBuffer(22));
+    e.setUint32(0, 0x06054b50, true); e.setUint16(8, files.length, true); e.setUint16(10, files.length, true); e.setUint32(12, csize, true); e.setUint32(16, off, true);
+    return new Blob(parts.concat(central, [e.buffer]), { type: 'application/zip' });
+  }
+  var cueUrl = {{GAME}}, base = cueUrl.substring(0, cueUrl.lastIndexOf('/') + 1);
+  fetch(cueUrl, { credentials: 'same-origin' }).then(function (r) { if (!r.ok) throw 0; return r.text(); }).then(function (text) {
+    var names = [], re = /^\s*FILE\s+(?:"([^"]+)"|(\S+))/gim, m;
+    while ((m = re.exec(text))) { names.push(m[1] || m[2]); }
+    if (!names.length) { throw 'The disc sheet does not list any files.'; }
+    var files = [{ name: {{GAMENAME}}, data: new TextEncoder().encode(text) }], seen = {};
+    return names.reduce(function (p, n) {
+      return p.then(function () {
+        if (seen[n]) return; seen[n] = 1;
+        var plain = n.split(/[\\/]/).pop();
+        fail('Loading ' + plain + ' ...');
+        return fetch(base + n.split('/').map(encodeURIComponent).join('/'), { credentials: 'same-origin' }).then(function (r) {
+          if (!r.ok) throw 'Could not find ' + n + ' next to the disc sheet.';
+          return r.arrayBuffer();
+        }).then(function (b) { files.push({ name: plain, data: new Uint8Array(b) }); });
+      });
+    }, Promise.resolve()).then(function () {
+      // the sheet must refer to the names as stored in the zip
+      files[0].data = new TextEncoder().encode(text.replace(/^(\s*FILE\s+)(?:"([^"]+)"|(\S+))/gim, function (a, pre, q, u) { var v = q || u; return pre + '"' + v.split(/[\\/]/).pop() + '"'; }));
+      return files;
+    });
+  }).then(function (files) {
+    note.hidden = true;
+    window.EJS_gameUrl = URL.createObjectURL(zipStore(files));
+    loadEmulator();
+  }).catch(function (e) { fail(typeof e === 'string' ? e : 'Could not load the disc files.'); });
+}
+</script>
+</body>
+</html>
