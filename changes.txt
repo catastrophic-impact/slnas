@@ -22,3 +22,4 @@
 - Emulation: BIOS files (put them in a BIOS folder, named like psx.bin) and .cue/.bin disc games.
 - Videos with sound or picture formats browsers cannot play (for example E-AC3 audio, HEVC) are now converted on the server while streaming; every video has a "Play a converted version" link. ffmpeg (GPLv3 static build) is bundled; the AppImage is about 75 MB.
 - First public release: version 0.1.0.
+- AppImage file name now includes the version.

@@ -37,10 +37,10 @@ SLNAS is built for a trusted home network. It is not meant to be put on the inte
 
 ## Quick start
 
-1. Download `SLNAS-x86_64.AppImage`, make it executable and run it:
+1. Download `SLNAS-0.1.0-x86_64.AppImage`, make it executable and run it:
    ```sh
-   chmod +x SLNAS-x86_64.AppImage
-   ./SLNAS-x86_64.AppImage
+   chmod +x SLNAS-0.1.0-x86_64.AppImage
+   ./SLNAS-0.1.0-x86_64.AppImage
    ```
    Your desktop needs the usual GUI libraries (X11 or Wayland, GL, `libxkbcommon`) and `libfuse2` to run AppImages. On a system without FUSE, run it with `--appimage-extract-and-run`.
 2. **Drives tab:** pick a Mirror Drive if you want mirroring. The drive must be mounted (open it in your file manager once).
@@ -188,7 +188,7 @@ The app is Rust (`app/`), built into an AppImage by scripts in `packaging/`. The
 cd app && cargo test
 
 # full AppImage (downloads pinned EmulatorJS, its cores and ffmpeg, verifies their SHA-256 sums)
-packaging/build-appimage.sh      # output: dist/SLNAS-x86_64.AppImage
+packaging/build-appimage.sh      # output: dist/SLNAS-<version>-x86_64.AppImage
 ```
 
 A few tests convert real video with ffmpeg and are skipped when no `ffmpeg` is on `PATH` (set `SLNAS_TEST_FFMPEG` to point at one).

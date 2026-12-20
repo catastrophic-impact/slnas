@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
-# Run inside slnas-box. Output: dist/SLNAS-x86_64.AppImage
+# Run inside slnas-box. Output: dist/SLNAS-<version>-x86_64.AppImage
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 . "$HOME/.cargo/env"
+VER="$(sed -n 's/^version = "\(.*\)"/\1/p' "$ROOT/app/Cargo.toml" | head -1)"
 TOOLS="$HOME/tools"
 mkdir -p "$TOOLS" "$ROOT/dist"
 # Pinned appimagetool release; checksum is GitHub's published digest for 1.9.1.
@@ -25,4 +26,4 @@ cp -r "$ROOT/.build/ffmpeg" "$AD/usr/share/slnas/ffmpeg"
 cp "$ROOT/packaging/slnas.desktop" "$ROOT/packaging/slnas.png" "$AD/"
 printf '#!/bin/sh\nexec "$(dirname "$(readlink -f "$0")")/usr/bin/slnas" "$@"\n' > "$AD/AppRun"
 chmod +x "$AD/AppRun"
-ARCH=x86_64 "$TOOLS/appimagetool" --appimage-extract-and-run "$AD" "$ROOT/dist/SLNAS-x86_64.AppImage"
+ARCH=x86_64 "$TOOLS/appimagetool" --appimage-extract-and-run "$AD" "$ROOT/dist/SLNAS-$VER-x86_64.AppImage"
